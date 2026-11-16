@@ -1,11 +1,25 @@
+from datetime import datetime
+from django.db import models, transaction
+from django.utils import timezone
+from django.core.exceptions import ValidationError as DjangoValidationError
+
 from rest_framework import viewsets, filters, status
+from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated, BasePermission
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 
 from apps.commons.mixins import AuditRetrieveMixin
 from apps.commons.permissions import IsHospitalAdmin, IsClinicalStaff
-from .models import Patient, PatientAllergy, PatientMedicalHistory
+from apps.organizations.models import Bed, Ward, Room, Hospital
+from .models import (
+    Patient,
+    PatientAllergy,
+    PatientMedicalHistory,
+    CheckInQueue,
+    Admission,
+    BedHistory,
+)
 from .serializers import (
     PatientCreateUpdateSerializer,
     PatientClinicalSerializer,
@@ -14,6 +28,13 @@ from .serializers import (
     PatientBillingSerializer,
     PatientAllergySerializer,
     PatientMedicalHistorySerializer,
+    CheckInQueueSerializer,
+    CheckInQueueCreateSerializer,
+    AdmissionSerializer,
+    AdmissionCreateSerializer,
+    AdmissionTransferBedSerializer,
+    AdmissionDischargeSerializer,
+    BedHistorySerializer,
 )
 
 
@@ -191,3 +212,407 @@ class PatientMedicalHistoryViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
         if self.action in ['create', 'update', 'partial_update', 'destroy']:
             return [IsClinicalStaff()]
         return [CanViewMedicalHistory()]
+
+
+class CheckInQueueViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Outpatient Arrival, Waiting Queue & Consultation Flow ViewSet (Task 6.1).
+    Appointment -> Patient Arrives -> Check-In -> Waiting Queue -> Doctor Consultation.
+    """
+    serializer_class = CheckInQueueSerializer
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['hospital', 'department', 'doctor', 'priority', 'status']
+    search_fields = [
+        'ticket_number', 'patient__first_name', 'patient__last_name',
+        'patient__medical_record_number', 'patient__phone_number',
+    ]
+    ordering_fields = ['priority', 'check_in_time', 'created_at']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return CheckInQueue.objects.none()
+
+        base_qs = CheckInQueue.objects.select_related(
+            'patient', 'appointment', 'hospital', 'department',
+            'doctor__staff_profile__user',
+        )
+
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(hospital__organization_id=staff.organization_id)
+
+        return CheckInQueue.objects.none()
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return CheckInQueueCreateSerializer
+        return CheckInQueueSerializer
+
+    def get_permissions(self):
+        if self.action in ['create', 'update', 'partial_update', 'destroy', 'call', 'start_consultation', 'complete', 'no_show']:
+            return [CanManagePatient()]
+        return [IsAuthenticated()]
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            instance = serializer.save()
+            # If linked to an appointment, transition appointment status to checked_in
+            if instance.appointment and instance.appointment.status in ['scheduled', 'confirmed']:
+                instance.appointment.status = 'checked_in'
+                instance.appointment.save()
+
+        headers = self.get_success_headers(serializer.data)
+        return Response(CheckInQueueSerializer(instance).data, status=status.HTTP_201_CREATED, headers=headers)
+
+    @action(detail=True, methods=['post'], url_path='call')
+    def call(self, request, pk=None):
+        entry = self.get_object()
+        if entry.status not in [CheckInQueue.Status.WAITING, CheckInQueue.Status.CALLED]:
+            return Response(
+                {"error": f"Cannot call patient with status '{entry.get_status_display()}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        entry.status = CheckInQueue.Status.CALLED
+        entry.called_time = timezone.now()
+        entry.save()
+        return Response(CheckInQueueSerializer(entry).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='start-consultation')
+    def start_consultation(self, request, pk=None):
+        entry = self.get_object()
+        if entry.status not in [CheckInQueue.Status.WAITING, CheckInQueue.Status.CALLED]:
+            return Response(
+                {"error": f"Cannot start consultation for patient with status '{entry.get_status_display()}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        with transaction.atomic():
+            entry.status = CheckInQueue.Status.WITH_DOCTOR
+            entry.consultation_start_time = timezone.now()
+            entry.save()
+            if entry.appointment and entry.appointment.status != 'in_progress':
+                entry.appointment.status = 'in_progress'
+                entry.appointment.save()
+        return Response(CheckInQueueSerializer(entry).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='complete')
+    def complete(self, request, pk=None):
+        entry = self.get_object()
+        if entry.status != CheckInQueue.Status.WITH_DOCTOR:
+            return Response(
+                {"error": "Only in-consultation visits can be completed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        with transaction.atomic():
+            entry.status = CheckInQueue.Status.COMPLETED
+            entry.completed_time = timezone.now()
+            entry.save()
+            if entry.appointment and entry.appointment.status != 'completed':
+                entry.appointment.status = 'completed'
+                entry.appointment.save()
+        return Response(CheckInQueueSerializer(entry).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='no-show')
+    def no_show(self, request, pk=None):
+        entry = self.get_object()
+        if entry.status in [CheckInQueue.Status.COMPLETED, CheckInQueue.Status.CANCELLED]:
+            return Response(
+                {"error": f"Cannot mark entry with status '{entry.get_status_display()}' as no-show."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        with transaction.atomic():
+            entry.status = CheckInQueue.Status.NO_SHOW
+            entry.save()
+            if entry.appointment and entry.appointment.status != 'no_show':
+                entry.appointment.status = 'no_show'
+                entry.appointment.save()
+        return Response(CheckInQueueSerializer(entry).data, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['get'], url_path='live-queue')
+    def live_queue(self, request):
+        """
+        Live Waiting Room Display (Task 6.1).
+        Prioritized by triage: Emergency > Urgent > Routine, then arrival time.
+        """
+        qs = self.get_queryset().filter(status__in=[CheckInQueue.Status.WAITING, CheckInQueue.Status.CALLED])
+        hospital_id = request.query_params.get('hospital')
+        department_id = request.query_params.get('department')
+        if hospital_id:
+            qs = qs.filter(hospital_id=hospital_id)
+        if department_id:
+            qs = qs.filter(department_id=department_id)
+
+        # Ordering: Emergency first, then Urgent, then Routine, then check_in_time
+        priority_order = models.Case(
+            models.When(priority=CheckInQueue.Priority.EMERGENCY, then=models.Value(1)),
+            models.When(priority=CheckInQueue.Priority.URGENT, then=models.Value(2)),
+            models.When(priority=CheckInQueue.Priority.ROUTINE, then=models.Value(3)),
+            default=models.Value(4),
+            output_field=models.IntegerField(),
+        )
+        ordered_qs = qs.annotate(priority_rank=priority_order).order_by('priority_rank', 'check_in_time')
+        page = self.paginate_queryset(ordered_qs)
+        if page is not None:
+            serializer = CheckInQueueSerializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+        serializer = CheckInQueueSerializer(ordered_qs, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class AdmissionViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Inpatient Admission & Bed Management ViewSet (Tasks 6.2, 6.3, 6.4).
+    Supports concurrency-safe bed allocation, patient transfer, and discharge protocol.
+    """
+    serializer_class = AdmissionSerializer
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['status', 'admission_type', 'hospital', 'department', 'ward', 'admitting_doctor']
+    search_fields = [
+        'admission_number', 'patient__first_name', 'patient__last_name',
+        'patient__medical_record_number', 'admission_reason',
+    ]
+    ordering_fields = ['admitted_at', 'discharged_at', 'created_at']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return Admission.objects.none()
+
+        base_qs = Admission.objects.select_related(
+            'patient', 'hospital', 'department',
+            'admitting_doctor__staff_profile__user',
+            'attending_doctor__staff_profile__user',
+            'primary_nurse__staff_profile__user',
+            'ward', 'room', 'bed',
+        ).prefetch_related(
+            'bed_histories__bed__room__ward',
+            'bed_histories__assigned_by',
+        )
+
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(hospital__organization_id=staff.organization_id)
+
+        return Admission.objects.none()
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return AdmissionCreateSerializer
+        elif self.action == 'transfer_bed':
+            return AdmissionTransferBedSerializer
+        elif self.action == 'discharge':
+            return AdmissionDischargeSerializer
+        return AdmissionSerializer
+
+    def get_permissions(self):
+        if self.action in ['create', 'update', 'partial_update', 'destroy', 'transfer_bed', 'discharge']:
+            return [IsClinicalStaff()]
+        return [IsAuthenticated()]
+
+    def create(self, request, *args, **kwargs):
+        """
+        Concurrency-safe patient admission with atomic bed locking (Task 6.2 & 6.3).
+        """
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        bed_instance = serializer.validated_data.get('bed')
+
+        with transaction.atomic():
+            # Concurrency lock on Bed
+            locked_bed = Bed.objects.select_for_update().get(pk=bed_instance.pk)
+            if locked_bed.status != Bed.BedStatus.AVAILABLE:
+                return Response(
+                    {"bed": [f"Bed {locked_bed.bed_number} was just occupied by another admission. Please select another bed."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            admission = serializer.save()
+
+            # Mark bed occupied
+            locked_bed.status = Bed.BedStatus.OCCUPIED
+            locked_bed.save()
+
+            # Create immutable BedHistory record
+            BedHistory.objects.create(
+                admission=admission,
+                bed=locked_bed,
+                action=BedHistory.Action.INITIAL_ASSIGNMENT,
+                assigned_by=request.user,
+            )
+
+        headers = self.get_success_headers(serializer.data)
+        return Response(AdmissionSerializer(admission).data, status=status.HTTP_201_CREATED, headers=headers)
+
+    @action(detail=True, methods=['post'], url_path='transfer-bed')
+    def transfer_bed(self, request, pk=None):
+        """
+        Transfer Patient to another Bed (Task 6.3).
+        Atomically releases old bed and occupies new bed with history audit logging.
+        """
+        admission = self.get_object()
+        if admission.status != Admission.Status.ADMITTED:
+            return Response(
+                {"error": f"Cannot transfer patient with admission status '{admission.get_status_display()}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = AdmissionTransferBedSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        target_ward = serializer.validated_data['target_ward']
+        target_room = serializer.validated_data['target_room']
+        target_bed = serializer.validated_data['target_bed']
+        transfer_reason = serializer.validated_data.get('transfer_reason', '')
+
+        with transaction.atomic():
+            # Lock admission
+            admission = Admission.objects.select_for_update().get(pk=admission.pk)
+            # Lock both current and target beds in deterministic order to prevent deadlock
+            bed_ids = sorted([admission.bed_id, target_bed.pk])
+            beds = {b.pk: b for b in Bed.objects.select_for_update().filter(pk__in=bed_ids)}
+
+            current_bed = beds[admission.bed_id]
+            new_bed = beds[target_bed.pk]
+
+            if new_bed.status != Bed.BedStatus.AVAILABLE:
+                return Response(
+                    {"target_bed": [f"Target Bed {new_bed.bed_number} is no longer available."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Close active bed history for current bed
+            active_histories = BedHistory.objects.filter(
+                admission=admission,
+                bed=current_bed,
+                released_at__isnull=True,
+            )
+            now = timezone.now()
+            active_histories.update(released_at=now)
+
+            # Release old bed
+            current_bed.status = Bed.BedStatus.AVAILABLE
+            current_bed.save()
+
+            # Occupy new bed
+            new_bed.status = Bed.BedStatus.OCCUPIED
+            new_bed.save()
+
+            # Update admission record
+            admission.ward = target_ward
+            admission.room = target_room
+            admission.bed = new_bed
+            admission.save()
+
+            # Create new BedHistory entry
+            BedHistory.objects.create(
+                admission=admission,
+                bed=new_bed,
+                action=BedHistory.Action.TRANSFER,
+                transfer_reason=transfer_reason,
+                assigned_by=request.user,
+            )
+
+        return Response(AdmissionSerializer(admission).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='discharge')
+    def discharge(self, request, pk=None):
+        """
+        Discharge Inpatient Workflow (Task 6.4).
+        Releases bed to AVAILABLE, records final clinical summary, disposition, and duration.
+        """
+        admission = self.get_object()
+        if admission.status != Admission.Status.ADMITTED:
+            return Response(
+                {"error": f"Cannot discharge patient with admission status '{admission.get_status_display()}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = AdmissionDischargeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        summary = serializer.validated_data['discharge_summary']
+        disposition = serializer.validated_data['discharge_disposition']
+        instructions = serializer.validated_data.get('discharge_instructions', '')
+        discharged_at = serializer.validated_data.get('discharged_at') or timezone.now()
+
+        with transaction.atomic():
+            admission = Admission.objects.select_for_update().get(pk=admission.pk)
+            locked_bed = Bed.objects.select_for_update().get(pk=admission.bed_id)
+
+            # Close active bed history
+            BedHistory.objects.filter(
+                admission=admission,
+                bed=locked_bed,
+                released_at__isnull=True,
+            ).update(released_at=discharged_at)
+
+            # Release bed
+            locked_bed.status = Bed.BedStatus.AVAILABLE
+            locked_bed.save()
+
+            # Create discharge release history entry
+            BedHistory.objects.create(
+                admission=admission,
+                bed=locked_bed,
+                action=BedHistory.Action.DISCHARGE,
+                released_at=discharged_at,
+                transfer_reason=f"Discharged: {summary[:100]}",
+                assigned_by=request.user,
+            )
+
+            # Update admission status and clinical summary
+            admission.status = Admission.Status.DISCHARGED
+            admission.discharged_at = discharged_at
+            admission.discharge_summary = summary
+            admission.discharge_disposition = disposition
+            admission.discharge_instructions = instructions
+            admission.save()
+
+        return Response(AdmissionSerializer(admission).data, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['get'], url_path='bed-occupancy')
+    def bed_occupancy(self, request):
+        """
+        Bed Occupancy Dashboard (Task 6.3).
+        Reports total beds, occupied, available, reserved, maintenance, and occupancy rate.
+        """
+        user = request.user
+        hospital_id = request.query_params.get('hospital')
+
+        beds_qs = Bed.objects.all()
+        if not (user.is_superuser or user.role == 'super_admin'):
+            staff = getattr(user, 'staff_profile', None)
+            if staff and staff.organization_id:
+                beds_qs = beds_qs.filter(room__ward__hospital__organization_id=staff.organization_id)
+            else:
+                return Response({"total_beds": 0, "available": 0, "occupied": 0, "occupancy_rate_percentage": 0.0})
+
+        if hospital_id:
+            beds_qs = beds_qs.filter(room__ward__hospital_id=hospital_id)
+
+        total = beds_qs.count()
+        occupied = beds_qs.filter(status=Bed.BedStatus.OCCUPIED).count()
+        available = beds_qs.filter(status=Bed.BedStatus.AVAILABLE).count()
+        reserved = beds_qs.filter(status=Bed.BedStatus.RESERVED).count()
+        maintenance = beds_qs.filter(status=Bed.BedStatus.MAINTENANCE).count()
+        rate = round((occupied / total * 100), 1) if total > 0 else 0.0
+
+        return Response({
+            "total_beds": total,
+            "occupied": occupied,
+            "available": available,
+            "reserved": reserved,
+            "maintenance": maintenance,
+            "occupancy_rate_percentage": rate,
+        }, status=status.HTTP_200_OK)
+

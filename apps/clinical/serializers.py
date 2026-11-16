@@ -1,5 +1,14 @@
 from rest_framework import serializers
-from .models import Patient, PatientAllergy, PatientMedicalHistory
+from django.core.exceptions import ValidationError as DjangoValidationError
+from apps.organizations.models import Ward, Room, Bed
+from .models import (
+    Patient,
+    PatientAllergy,
+    PatientMedicalHistory,
+    CheckInQueue,
+    Admission,
+    BedHistory,
+)
 
 
 class PatientAllergySerializer(serializers.ModelSerializer):
@@ -179,3 +188,213 @@ class PatientBillingSerializer(serializers.ModelSerializer):
             'created_at',
         ]
         read_only_fields = ['id', 'medical_record_number', 'created_at']
+
+
+class CheckInQueueSerializer(serializers.ModelSerializer):
+    """
+    Detailed read representation for outpatient check-in queue entries (Task 6.1).
+    """
+    patient_name = serializers.CharField(source='patient.full_name', read_only=True)
+    patient_mrn = serializers.CharField(source='patient.medical_record_number', read_only=True)
+    patient_phone = serializers.CharField(source='patient.phone_number', read_only=True)
+    hospital_name = serializers.CharField(source='hospital.name', read_only=True)
+    department_name = serializers.CharField(source='department.name', read_only=True)
+    doctor_name = serializers.CharField(source='doctor.staff_profile.user.full_name', read_only=True, default=None)
+    doctor_specialization = serializers.CharField(source='doctor.specialization', read_only=True, default=None)
+    priority_display = serializers.CharField(source='get_priority_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    waiting_duration_minutes = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = CheckInQueue
+        fields = [
+            'id', 'ticket_number', 'patient', 'patient_name', 'patient_mrn', 'patient_phone',
+            'appointment', 'hospital', 'hospital_name', 'department', 'department_name',
+            'doctor', 'doctor_name', 'doctor_specialization',
+            'priority', 'priority_display', 'status', 'status_display',
+            'check_in_time', 'called_time', 'consultation_start_time', 'completed_time',
+            'waiting_duration_minutes', 'triage_notes',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'ticket_number', 'check_in_time', 'called_time',
+            'consultation_start_time', 'completed_time',
+            'waiting_duration_minutes', 'created_at', 'updated_at',
+        ]
+
+
+class CheckInQueueCreateSerializer(serializers.ModelSerializer):
+    """
+    Serializer for checking in a patient (from an appointment or walk-in).
+    """
+    class Meta:
+        model = CheckInQueue
+        fields = [
+            'id', 'patient', 'appointment', 'hospital', 'department',
+            'doctor', 'priority', 'triage_notes',
+        ]
+        read_only_fields = ['id']
+
+    def validate(self, attrs):
+        temp_instance = CheckInQueue(**attrs)
+        try:
+            temp_instance.clean()
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
+        return attrs
+
+
+class BedHistorySerializer(serializers.ModelSerializer):
+    """
+    Chronological audit trail of bed assignments, transfers, and releases (Task 6.3).
+    """
+    bed_number = serializers.CharField(source='bed.bed_number', read_only=True)
+    room_number = serializers.CharField(source='bed.room.room_number', read_only=True)
+    ward_name = serializers.CharField(source='bed.room.ward.name', read_only=True)
+    action_display = serializers.CharField(source='get_action_display', read_only=True)
+    assigned_by_name = serializers.CharField(source='assigned_by.full_name', read_only=True, default=None)
+
+    class Meta:
+        model = BedHistory
+        fields = [
+            'id', 'admission', 'bed', 'bed_number', 'room_number', 'ward_name',
+            'action', 'action_display', 'assigned_at', 'released_at',
+            'transfer_reason', 'assigned_by', 'assigned_by_name',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
+class AdmissionSerializer(serializers.ModelSerializer):
+    """
+    Comprehensive read representation for inpatient hospitalization (Tasks 6.2, 6.3, 6.4).
+    """
+    patient_name = serializers.CharField(source='patient.full_name', read_only=True)
+    patient_mrn = serializers.CharField(source='patient.medical_record_number', read_only=True)
+    patient_phone = serializers.CharField(source='patient.phone_number', read_only=True)
+    patient_gender = serializers.CharField(source='patient.get_gender_display', read_only=True)
+    patient_dob = serializers.DateField(source='patient.dob', read_only=True)
+
+    hospital_name = serializers.CharField(source='hospital.name', read_only=True)
+    department_name = serializers.CharField(source='department.name', read_only=True)
+
+    admitting_doctor_name = serializers.CharField(source='admitting_doctor.staff_profile.user.full_name', read_only=True)
+    attending_doctor_name = serializers.CharField(source='attending_doctor.staff_profile.user.full_name', read_only=True, default=None)
+    primary_nurse_name = serializers.CharField(source='primary_nurse.staff_profile.user.full_name', read_only=True, default=None)
+
+    ward_name = serializers.CharField(source='ward.name', read_only=True)
+    ward_type = serializers.CharField(source='ward.get_ward_type_display', read_only=True)
+    room_number = serializers.CharField(source='room.room_number', read_only=True)
+    room_type = serializers.CharField(source='room.get_room_type_display', read_only=True)
+    daily_rate = serializers.DecimalField(source='room.daily_rate', max_digits=10, decimal_places=2, read_only=True)
+    bed_number = serializers.CharField(source='bed.bed_number', read_only=True)
+
+    admission_type_display = serializers.CharField(source='get_admission_type_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    discharge_disposition_display = serializers.CharField(source='get_discharge_disposition_display', read_only=True, default=None)
+
+    total_stay_days = serializers.IntegerField(read_only=True)
+    estimated_room_charges = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    bed_histories = BedHistorySerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Admission
+        fields = [
+            'id', 'admission_number',
+            'patient', 'patient_name', 'patient_mrn', 'patient_phone', 'patient_gender', 'patient_dob',
+            'hospital', 'hospital_name', 'department', 'department_name',
+            'admitting_doctor', 'admitting_doctor_name',
+            'attending_doctor', 'attending_doctor_name',
+            'primary_nurse', 'primary_nurse_name',
+            'ward', 'ward_name', 'ward_type',
+            'room', 'room_number', 'room_type', 'daily_rate',
+            'bed', 'bed_number',
+            'admission_type', 'admission_type_display',
+            'status', 'status_display',
+            'admission_reason', 'admitting_diagnosis',
+            'admitted_at', 'discharged_at',
+            'discharge_summary', 'discharge_disposition', 'discharge_disposition_display',
+            'discharge_instructions',
+            'total_stay_days', 'estimated_room_charges',
+            'bed_histories',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'admission_number', 'status', 'admitted_at', 'discharged_at',
+            'total_stay_days', 'estimated_room_charges', 'created_at', 'updated_at',
+        ]
+
+
+class AdmissionCreateSerializer(serializers.ModelSerializer):
+    """
+    Serializer for creating a new patient admission and reserving/assigning a bed.
+    """
+    class Meta:
+        model = Admission
+        fields = [
+            'id', 'patient', 'hospital', 'department',
+            'admitting_doctor', 'attending_doctor', 'primary_nurse',
+            'ward', 'room', 'bed',
+            'admission_type', 'admission_reason', 'admitting_diagnosis',
+            'admitted_at',
+        ]
+        read_only_fields = ['id']
+
+    def validate(self, attrs):
+        temp_instance = Admission(**attrs)
+        try:
+            temp_instance.clean()
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
+
+        bed = attrs.get('bed')
+        if bed and bed.status != Bed.BedStatus.AVAILABLE:
+            raise serializers.ValidationError({
+                'bed': f"Bed {bed.bed_number} is currently '{bed.get_status_display()}' and cannot be assigned."
+            })
+
+        return attrs
+
+
+class AdmissionTransferBedSerializer(serializers.Serializer):
+    """
+    Serializer for transferring an admitted patient to a new target bed (Task 6.3).
+    """
+    target_ward = serializers.PrimaryKeyRelatedField(queryset=Ward.objects.all())
+    target_room = serializers.PrimaryKeyRelatedField(queryset=Room.objects.all())
+    target_bed = serializers.PrimaryKeyRelatedField(queryset=Bed.objects.all())
+    transfer_reason = serializers.CharField(max_length=255, required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        target_ward = attrs['target_ward']
+        target_room = attrs['target_room']
+        target_bed = attrs['target_bed']
+
+        if target_room.ward_id != target_ward.id:
+            raise serializers.ValidationError({
+                'target_room': f"Room {target_room.room_number} does not belong to Ward {target_ward.name}."
+            })
+        if target_bed.room_id != target_room.id:
+            raise serializers.ValidationError({
+                'target_bed': f"Bed {target_bed.bed_number} does not belong to Room {target_room.room_number}."
+            })
+        if target_bed.status != Bed.BedStatus.AVAILABLE:
+            raise serializers.ValidationError({
+                'target_bed': f"Target Bed {target_bed.bed_number} is currently '{target_bed.get_status_display()}' and cannot be transferred into."
+            })
+
+        return attrs
+
+
+class AdmissionDischargeSerializer(serializers.Serializer):
+    """
+    Serializer for discharging an admitted patient with final clinical summary (Task 6.4).
+    """
+    discharge_summary = serializers.CharField(required=True, min_length=5)
+    discharge_disposition = serializers.ChoiceField(
+        choices=Admission.DischargeDisposition.choices,
+        default=Admission.DischargeDisposition.HOME,
+    )
+    discharge_instructions = serializers.CharField(required=False, allow_blank=True, default='')
+    discharged_at = serializers.DateTimeField(required=False)
+

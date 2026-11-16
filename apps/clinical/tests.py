@@ -1,12 +1,31 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, time
+from decimal import Decimal
 from django.core.exceptions import ValidationError
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.accounts.models import User
-from apps.organizations.models import Hospital, Organization, StaffProfile
-from .models import Patient, PatientAllergy, PatientMedicalHistory
+from apps.organizations.models import (
+    Hospital,
+    Organization,
+    Department,
+    DoctorProfile,
+    StaffProfile,
+    Ward,
+    Room,
+    Bed,
+)
+from apps.scheduling.models import Appointment
+from .models import (
+    Patient,
+    PatientAllergy,
+    PatientMedicalHistory,
+    CheckInQueue,
+    Admission,
+    BedHistory,
+)
 
 
 class PatientModelsTests(TestCase):
@@ -114,6 +133,89 @@ class PatientModelsTests(TestCase):
         )
         self.assertEqual(str(history), "Alice Wonderland - Type 1 Diabetes")
         self.assertEqual(patient.medical_histories.count(), 1)
+
+    def test_admission_and_bed_history_models(self):
+        dept = Department.objects.create(hospital=self.hosp1, name="Internal Medicine", code="IMED")
+        doctor_user = User.objects.create_user(
+            email="dr.house@mediflow.com", phone_number="+998901112299", full_name="Gregory House",
+            password="StrongPassword123!", role=User.Role.DOCTOR, is_active=True,
+        )
+        staff = StaffProfile.objects.create(
+            user=doctor_user, organization=self.org1, hospital=self.hosp1, department=dept,
+            employee_id="MED-01", hire_date=date(2024, 1, 1),
+        )
+        doctor = DoctorProfile.objects.create(
+            staff_profile=staff, specialization="Diagnostician",
+            years_of_experience=20, consultation_fee=Decimal("300.00"),
+            license_number="LIC-HOUSE-1", license_expiry_date=date(2030, 1, 1),
+        )
+        patient = Patient.objects.create(
+            first_name="Robert", last_name="Chase", dob=date(1979, 2, 12),
+            phone_number="+998901112288", organization=self.org1, primary_hospital=self.hosp1,
+        )
+        ward = Ward.objects.create(hospital=self.hosp1, department=dept, name="Medical Ward A", code="MWA", floor=2)
+        room = Room.objects.create(ward=ward, room_number="201", daily_rate=Decimal("150.00"))
+        bed = Bed.objects.create(room=room, bed_number="201-A", status=Bed.BedStatus.AVAILABLE)
+
+        # 1. Valid admission creation
+        admission = Admission.objects.create(
+            patient=patient,
+            hospital=self.hosp1,
+            department=dept,
+            admitting_doctor=doctor,
+            ward=ward,
+            room=room,
+            bed=bed,
+            admission_type=Admission.AdmissionType.EMERGENCY,
+            admission_reason="Acute Respiratory Distress",
+            admitted_at=timezone.now() - timedelta(days=2),
+        )
+        self.assertTrue(admission.admission_number.startswith("ADM-"))
+        self.assertEqual(admission.status, Admission.Status.ADMITTED)
+        self.assertEqual(admission.total_stay_days, 2)
+        self.assertEqual(admission.estimated_room_charges, Decimal("300.00"))
+
+        # 2. Hierarchy validation: Bed belonging to another room fails
+        other_room = Room.objects.create(ward=ward, room_number="202", daily_rate=Decimal("150.00"))
+        invalid_admission = Admission(
+            patient=patient,
+            hospital=self.hosp1,
+            department=dept,
+            admitting_doctor=doctor,
+            ward=ward,
+            room=other_room,  # mismatch with bed!
+            bed=bed,
+            admission_reason="Test Mismatch",
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            invalid_admission.clean()
+        self.assertIn("bed", str(ctx.exception))
+
+        # 3. Discharge validation: discharged status requires summary
+        admission.status = Admission.Status.DISCHARGED
+        admission.discharge_summary = ""
+        with self.assertRaises(ValidationError) as ctx:
+            admission.clean()
+        self.assertIn("discharge_summary", str(ctx.exception))
+
+    def test_check_in_queue_model(self):
+        dept = Department.objects.create(hospital=self.hosp1, name="Cardiology", code="CARD")
+        patient = Patient.objects.create(
+            first_name="James", last_name="Wilson", dob=date(1975, 4, 1),
+            phone_number="+998901112277", organization=self.org1, primary_hospital=self.hosp1,
+        )
+        queue_entry = CheckInQueue.objects.create(
+            patient=patient,
+            hospital=self.hosp1,
+            department=dept,
+            priority=CheckInQueue.Priority.URGENT,
+            triage_notes="Severe chest pain",
+        )
+        self.assertTrue(queue_entry.ticket_number.startswith("CARD-"))
+        self.assertEqual(queue_entry.status, CheckInQueue.Status.WAITING)
+        self.assertGreaterEqual(queue_entry.waiting_duration_minutes, 0)
+        self.assertIn("James Wilson", str(queue_entry))
+
 
 
 class PatientAPIPrivacyAndScopingTests(APITestCase):
@@ -310,3 +412,376 @@ class PatientAPIPrivacyAndScopingTests(APITestCase):
         res_create_allergy = self.client.post("/api/clinical/allergies/", allergy_payload, format="json")
         self.assertEqual(res_create_allergy.status_code, status.HTTP_201_CREATED)
         self.assertEqual(res_create_allergy.data["allergen"], "Aspirin")
+
+
+class Phase6CheckInAndAdmissionsAPITests(APITestCase):
+    def setUp(self):
+        self.password = "StrongPassword123!"
+
+        # Organization 1 & Hospital 1
+        self.org1 = Organization.objects.create(
+            name="St. Jude Health", legal_name="St. Jude Health LLC", tax_id="TAX-SJ-1",
+            address="100 Jude St", email="info@stjude.com", phone_number="+998901001001",
+        )
+        self.hosp1 = Hospital.objects.create(
+            organization=self.org1, name="St. Jude Main", code="SJM-01",
+            address="100 Jude St", city="Tashkent", phone_number="+998901001002", email="main@stjude.com",
+        )
+        self.dept1 = Department.objects.create(hospital=self.hosp1, name="General Medicine", code="GMED")
+
+        # Organization 2
+        self.org2 = Organization.objects.create(
+            name="Apex Health", legal_name="Apex Health LLC", tax_id="TAX-APX-2",
+            address="200 Apex Rd", email="info@apex.com", phone_number="+998901002001",
+        )
+        self.hosp2 = Hospital.objects.create(
+            organization=self.org2, name="Apex Clinic", code="APX-01",
+            address="200 Apex Rd", city="Samarkand", phone_number="+998901002002", email="clinic@apex.com",
+        )
+        self.dept2 = Department.objects.create(hospital=self.hosp2, name="Emergency Care", code="EMERG")
+
+        # Doctor in Org 1
+        self.doctor_user = User.objects.create_user(
+            email="dr.meredith@stjude.com", phone_number="+998901001010", full_name="Dr. Meredith Grey",
+            password=self.password, role=User.Role.DOCTOR, is_active=True,
+        )
+        self.doctor_staff = StaffProfile.objects.create(
+            user=self.doctor_user, organization=self.org1, hospital=self.hosp1,
+            department=self.dept1, employee_id="DOC-GREY", hire_date=date(2024, 1, 1),
+        )
+        self.doctor = DoctorProfile.objects.create(
+            staff_profile=self.doctor_staff, specialization="General Surgery",
+            years_of_experience=15, consultation_fee=Decimal("150.00"),
+            license_number="LIC-GREY-1", license_expiry_date=date(2030, 1, 1),
+        )
+
+        # Receptionist in Org 1
+        self.receptionist_user = User.objects.create_user(
+            email="reception.jude@stjude.com", phone_number="+998901001011", full_name="Receptionist Jude",
+            password=self.password, role=User.Role.RECEPTIONIST, is_active=True,
+        )
+        StaffProfile.objects.create(
+            user=self.receptionist_user, organization=self.org1, hospital=self.hosp1,
+            department=self.dept1, employee_id="REC-JUDE", hire_date=date(2024, 1, 1),
+        )
+
+        # Doctor in Org 2
+        self.doctor_user_org2 = User.objects.create_user(
+            email="dr.apex@apex.com", phone_number="+998901002010", full_name="Dr. Apex",
+            password=self.password, role=User.Role.DOCTOR, is_active=True,
+        )
+        self.doctor_staff_org2 = StaffProfile.objects.create(
+            user=self.doctor_user_org2, organization=self.org2, hospital=self.hosp2,
+            department=self.dept2, employee_id="DOC-APX", hire_date=date(2024, 1, 1),
+        )
+        self.doctor_org2 = DoctorProfile.objects.create(
+            staff_profile=self.doctor_staff_org2, specialization="Emergency Medicine",
+            years_of_experience=8, consultation_fee=Decimal("120.00"),
+            license_number="LIC-APX-1", license_expiry_date=date(2030, 1, 1),
+        )
+
+        # Patients
+        self.patient1 = Patient.objects.create(
+            first_name="George", last_name="O'Malley", dob=date(1980, 3, 3),
+            gender=Patient.Gender.MALE, blood_type=Patient.BloodType.O_POS,
+            phone_number="+998901001020", organization=self.org1, primary_hospital=self.hosp1,
+        )
+        self.patient2 = Patient.objects.create(
+            first_name="Izzie", last_name="Stevens", dob=date(1982, 5, 5),
+            gender=Patient.Gender.FEMALE, blood_type=Patient.BloodType.A_POS,
+            phone_number="+998901001021", organization=self.org1, primary_hospital=self.hosp1,
+        )
+        self.patient_org2 = Patient.objects.create(
+            first_name="Alex", last_name="Karev", dob=date(1978, 8, 8),
+            gender=Patient.Gender.MALE, blood_type=Patient.BloodType.B_POS,
+            phone_number="+998901002020", organization=self.org2, primary_hospital=self.hosp2,
+        )
+
+        # Physical Infrastructure: Ward, Room, Beds
+        self.ward1 = Ward.objects.create(
+            hospital=self.hosp1, department=self.dept1, name="Surgical Ward 3", code="SW-03", floor=3,
+        )
+        self.room1 = Room.objects.create(
+            ward=self.ward1, room_number="301", daily_rate=Decimal("120.00"),
+        )
+        self.bed1 = Bed.objects.create(
+            room=self.room1, bed_number="301-A", status=Bed.BedStatus.AVAILABLE,
+        )
+        self.bed2 = Bed.objects.create(
+            room=self.room1, bed_number="301-B", status=Bed.BedStatus.AVAILABLE,
+        )
+
+    def test_walk_in_patient_check_in_creates_queue_entry(self):
+        self.client.force_authenticate(user=self.receptionist_user)
+        payload = {
+            "patient": str(self.patient1.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "doctor": str(self.doctor.pk),
+            "priority": "urgent",
+            "triage_notes": "High fever and abdominal discomfort",
+        }
+        res = self.client.post("/api/clinical/check-ins/", payload, format="json")
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["ticket_number"].startswith("GMED-"))
+        self.assertEqual(res.data["status"], "waiting")
+        self.assertEqual(res.data["priority"], "urgent")
+        self.assertEqual(res.data["patient_name"], "George O'Malley")
+
+    def test_appointment_check_in_and_status_synchronization(self):
+        # 1. Create an appointment
+        start = timezone.now() + timedelta(days=1, hours=9)
+        end = start + timedelta(minutes=30)
+        appt = Appointment.objects.create(
+            patient=self.patient1, doctor=self.doctor,
+            hospital=self.hosp1, department=self.dept1,
+            start_time=start, end_time=end,
+            status=Appointment.Status.CONFIRMED, reason="Pre-op evaluation",
+        )
+
+        # 2. Receptionist checks in the patient with appointment linked
+        self.client.force_authenticate(user=self.receptionist_user)
+        payload = {
+            "patient": str(self.patient1.pk),
+            "appointment": str(appt.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "doctor": str(self.doctor.pk),
+            "priority": "routine",
+        }
+        res_checkin = self.client.post("/api/clinical/check-ins/", payload, format="json")
+        self.assertEqual(res_checkin.status_code, status.HTTP_201_CREATED)
+        entry_id = res_checkin.data["id"]
+
+        appt.refresh_from_db()
+        self.assertEqual(appt.status, Appointment.Status.CHECKED_IN)
+
+        # 3. Nurse or Receptionist calls the patient
+        res_call = self.client.post(f"/api/clinical/check-ins/{entry_id}/call/")
+        self.assertEqual(res_call.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_call.data["status"], "called")
+
+        # 4. Doctor starts consultation
+        self.client.force_authenticate(user=self.doctor_user)
+        res_start = self.client.post(f"/api/clinical/check-ins/{entry_id}/start-consultation/")
+        self.assertEqual(res_start.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_start.data["status"], "with_doctor")
+
+        appt.refresh_from_db()
+        self.assertEqual(appt.status, Appointment.Status.IN_PROGRESS)
+
+        # 5. Doctor completes consultation
+        res_complete = self.client.post(f"/api/clinical/check-ins/{entry_id}/complete/")
+        self.assertEqual(res_complete.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_complete.data["status"], "completed")
+
+        appt.refresh_from_db()
+        self.assertEqual(appt.status, Appointment.Status.COMPLETED)
+
+    def test_live_queue_prioritization(self):
+        self.client.force_authenticate(user=self.receptionist_user)
+
+        # Routine patient arrives first
+        self.client.post("/api/clinical/check-ins/", {
+            "patient": str(self.patient1.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "priority": "routine",
+        }, format="json")
+
+        # Emergency patient arrives second
+        self.client.post("/api/clinical/check-ins/", {
+            "patient": str(self.patient2.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "priority": "emergency",
+        }, format="json")
+
+        res_queue = self.client.get(f"/api/clinical/check-ins/live-queue/?hospital={self.hosp1.pk}")
+        self.assertEqual(res_queue.status_code, status.HTTP_200_OK)
+        results = res_queue.data["results"] if "results" in res_queue.data else res_queue.data
+        self.assertEqual(len(results), 2)
+        # Emergency patient must be prioritized first
+        self.assertEqual(results[0]["priority"], "emergency")
+        self.assertEqual(results[0]["patient_name"], "Izzie Stevens")
+        self.assertEqual(results[1]["priority"], "routine")
+        self.assertEqual(results[1]["patient_name"], "George O'Malley")
+
+    def test_inpatient_admission_concurrency_and_bed_assignment(self):
+        self.client.force_authenticate(user=self.doctor_user)
+        payload = {
+            "patient": str(self.patient1.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "admitting_doctor": str(self.doctor.pk),
+            "ward": str(self.ward1.pk),
+            "room": str(self.room1.pk),
+            "bed": str(self.bed1.pk),
+            "admission_type": "elective",
+            "admission_reason": "Scheduled Appendectomy",
+            "admitting_diagnosis": "Chronic Appendicitis",
+        }
+        res = self.client.post("/api/clinical/admissions/", payload, format="json")
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["admission_number"].startswith("ADM-"))
+        self.assertEqual(res.data["status"], "admitted")
+        self.assertEqual(res.data["bed_number"], "301-A")
+
+        # Bed status automatically updated to OCCUPIED
+        self.bed1.refresh_from_db()
+        self.assertEqual(self.bed1.status, Bed.BedStatus.OCCUPIED)
+
+        # Bed history audit entry created
+        admission_id = res.data["id"]
+        histories = BedHistory.objects.filter(admission_id=admission_id)
+        self.assertEqual(histories.count(), 1)
+        self.assertEqual(histories.first().action, BedHistory.Action.INITIAL_ASSIGNMENT)
+
+    def test_prevent_double_assignment_to_occupied_bed(self):
+        # 1. Admit patient 1 to bed 1
+        self.client.force_authenticate(user=self.doctor_user)
+        payload1 = {
+            "patient": str(self.patient1.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "admitting_doctor": str(self.doctor.pk),
+            "ward": str(self.ward1.pk),
+            "room": str(self.room1.pk),
+            "bed": str(self.bed1.pk),
+            "admission_reason": "Patient 1 Admission",
+        }
+        res1 = self.client.post("/api/clinical/admissions/", payload1, format="json")
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+
+        # 2. Attempt to admit patient 2 to the same bed
+        payload2 = {
+            "patient": str(self.patient2.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "admitting_doctor": str(self.doctor.pk),
+            "ward": str(self.ward1.pk),
+            "room": str(self.room1.pk),
+            "bed": str(self.bed1.pk),
+            "admission_reason": "Patient 2 Admission Attempt",
+        }
+        res2 = self.client.post("/api/clinical/admissions/", payload2, format="json")
+        self.assertEqual(res2.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("already occupied", str(res2.data))
+
+    def test_transfer_patient_bed_and_bed_history_tracking(self):
+        # 1. Admit patient 1 to bed 1
+        self.client.force_authenticate(user=self.doctor_user)
+        payload = {
+            "patient": str(self.patient1.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "admitting_doctor": str(self.doctor.pk),
+            "ward": str(self.ward1.pk),
+            "room": str(self.room1.pk),
+            "bed": str(self.bed1.pk),
+            "admission_reason": "Observation",
+        }
+        res = self.client.post("/api/clinical/admissions/", payload, format="json")
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        adm_id = res.data["id"]
+
+        # 2. Transfer patient to bed 2
+        transfer_payload = {
+            "target_ward": str(self.ward1.pk),
+            "target_room": str(self.room1.pk),
+            "target_bed": str(self.bed2.pk),
+            "transfer_reason": "Requested bed near window",
+        }
+        res_transfer = self.client.post(f"/api/clinical/admissions/{adm_id}/transfer-bed/", transfer_payload, format="json")
+        self.assertEqual(res_transfer.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_transfer.data["bed_number"], "301-B")
+
+        # Bed statuses updated: bed1 is AVAILABLE, bed2 is OCCUPIED
+        self.bed1.refresh_from_db()
+        self.bed2.refresh_from_db()
+        self.assertEqual(self.bed1.status, Bed.BedStatus.AVAILABLE)
+        self.assertEqual(self.bed2.status, Bed.BedStatus.OCCUPIED)
+
+        # Bed history tracks both entries
+        histories = BedHistory.objects.filter(admission_id=adm_id).order_by('created_at')
+        self.assertEqual(histories.count(), 2)
+        initial_h, transfer_h = histories[0], histories[1]
+        self.assertIsNotNone(initial_h.released_at)
+        self.assertEqual(transfer_h.action, BedHistory.Action.TRANSFER)
+        self.assertEqual(transfer_h.transfer_reason, "Requested bed near window")
+
+    def test_discharge_workflow_releases_bed_and_computes_charges(self):
+        self.client.force_authenticate(user=self.doctor_user)
+        admission = Admission.objects.create(
+            patient=self.patient1,
+            hospital=self.hosp1,
+            department=self.dept1,
+            admitting_doctor=self.doctor,
+            ward=self.ward1,
+            room=self.room1,
+            bed=self.bed1,
+            admission_reason="Post-op recovery",
+            admitted_at=timezone.now() - timedelta(days=3),
+        )
+        self.bed1.status = Bed.BedStatus.OCCUPIED
+        self.bed1.save()
+
+        # Discharge patient
+        discharge_payload = {
+            "discharge_summary": "Patient recovered with no complications. Vitals stable.",
+            "discharge_disposition": "home",
+            "discharge_instructions": "Take prescribed antibiotics for 5 days. Rest at home.",
+        }
+        res_discharge = self.client.post(f"/api/clinical/admissions/{admission.pk}/discharge/", discharge_payload, format="json")
+        self.assertEqual(res_discharge.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_discharge.data["status"], "discharged")
+        self.assertEqual(res_discharge.data["discharge_disposition"], "home")
+        self.assertEqual(res_discharge.data["total_stay_days"], 3)
+        # 3 days * $120.00 daily rate = $360.00
+        self.assertEqual(Decimal(str(res_discharge.data["estimated_room_charges"])), Decimal("360.00"))
+
+        # Bed is released
+        self.bed1.refresh_from_db()
+        self.assertEqual(self.bed1.status, Bed.BedStatus.AVAILABLE)
+
+    def test_bed_occupancy_dashboard_metrics(self):
+        # self.bed1 is OCCUPIED, self.bed2 is AVAILABLE
+        self.bed1.status = Bed.BedStatus.OCCUPIED
+        self.bed1.save()
+
+        self.client.force_authenticate(user=self.doctor_user)
+        res = self.client.get(f"/api/clinical/admissions/bed-occupancy/?hospital={self.hosp1.pk}")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["total_beds"], 2)
+        self.assertEqual(res.data["occupied"], 1)
+        self.assertEqual(res.data["available"], 1)
+        self.assertEqual(res.data["occupancy_rate_percentage"], 50.0)
+
+    def test_multi_tenant_isolation_on_admissions_and_check_ins(self):
+        # Create an admission in Org 2
+        ward_org2 = Ward.objects.create(
+            hospital=self.hosp2, department=self.dept2, name="Apex Ward", code="AW-01", floor=1,
+        )
+        room_org2 = Room.objects.create(ward=ward_org2, room_number="101")
+        bed_org2 = Bed.objects.create(room=room_org2, bed_number="101-A", status=Bed.BedStatus.OCCUPIED)
+        adm_org2 = Admission.objects.create(
+            patient=self.patient_org2,
+            hospital=self.hosp2,
+            department=self.dept2,
+            admitting_doctor=self.doctor_org2,
+            ward=ward_org2,
+            room=room_org2,
+            bed=bed_org2,
+            admission_reason="Apex Inpatient Care",
+        )
+
+        # Doctor in Org 1 cannot see or retrieve admission in Org 2
+        self.client.force_authenticate(user=self.doctor_user)
+        res_list = self.client.get("/api/clinical/admissions/")
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        ids = [item["id"] for item in res_list.data["results"]]
+        self.assertNotIn(str(adm_org2.pk), ids)
+
+        res_detail = self.client.get(f"/api/clinical/admissions/{adm_org2.pk}/")
+        self.assertEqual(res_detail.status_code, status.HTTP_404_NOT_FOUND)
+
