@@ -19,6 +19,10 @@ from .models import (
     CheckInQueue,
     Admission,
     BedHistory,
+    Encounter,
+    ClinicalNote,
+    Diagnosis,
+    VitalSign,
 )
 from .serializers import (
     PatientCreateUpdateSerializer,
@@ -35,6 +39,11 @@ from .serializers import (
     AdmissionTransferBedSerializer,
     AdmissionDischargeSerializer,
     BedHistorySerializer,
+    EncounterSerializer,
+    EncounterCreateUpdateSerializer,
+    ClinicalNoteSerializer,
+    DiagnosisSerializer,
+    VitalSignSerializer,
 )
 
 
@@ -90,6 +99,38 @@ class CanViewMedicalHistory(BasePermission):
         if hasattr(user, 'has_role'):
             return user.has_role('admin', 'super_admin', 'doctor', 'nurse')
         return False
+
+
+class CanAccessClinicalRecords(BasePermission):
+    """
+    EHR and Clinical Records (Encounters, Clinical Notes, Diagnoses, Vitals)
+    can only be accessed by Clinical Staff (Doctors, Nurses) and Medical Administrators.
+    Strictly forbidden for Receptionists, Pharmacists, and Accountants (Phase 20 / Phase 27.4).
+    """
+    message = "You do not have permission to access clinical EHR records."
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return False
+        if user.is_superuser or user.role in ['admin', 'super_admin', 'doctor', 'nurse']:
+            return True
+        if hasattr(user, 'has_role'):
+            return user.has_role('admin', 'super_admin', 'doctor', 'nurse')
+        return False
+
+
+class CanSignClinicalNote(BasePermission):
+    """
+    Only Doctors, Administrators, or the original Note Author can electronically sign clinical notes.
+    """
+    message = "Only authorized doctors or the note author may sign this clinical note."
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if user.is_superuser or user.role in ['admin', 'super_admin', 'doctor']:
+            return True
+        return obj.author_id == user.id
 
 
 class PatientViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
@@ -615,4 +656,184 @@ class AdmissionViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
             "maintenance": maintenance,
             "occupancy_rate_percentage": rate,
         }, status=status.HTTP_200_OK)
+
+
+class EncounterViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Clinical Encounter Management (Task 7.1).
+    Multi-tenant scoped, audit-logged clinical interactions between patients and clinicians.
+    """
+    permission_classes = [IsAuthenticated, CanAccessClinicalRecords]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['patient', 'doctor', 'hospital', 'department', 'encounter_type', 'status', 'priority']
+    search_fields = [
+        'patient__first_name', 'patient__last_name',
+        'patient__medical_record_number', 'reason_for_visit',
+        'doctor__staff_profile__user__first_name', 'doctor__staff_profile__user__last_name',
+    ]
+    ordering_fields = ['start_time', 'end_time', 'priority', 'created_at']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return Encounter.objects.none()
+
+        base_qs = Encounter.objects.select_related(
+            'patient', 'doctor__staff_profile__user', 'hospital', 'department', 'appointment', 'admission'
+        ).prefetch_related('clinical_notes', 'diagnoses', 'vital_signs')
+
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(hospital__organization_id=staff.organization_id)
+
+        return Encounter.objects.none()
+
+    def get_serializer_class(self):
+        if self.action in ['create', 'update', 'partial_update']:
+            return EncounterCreateUpdateSerializer
+        return EncounterSerializer
+
+    @action(detail=True, methods=['post'], url_path='complete')
+    def complete_encounter(self, request, pk=None):
+        """Marks encounter as COMPLETED and records completion timestamp."""
+        encounter = self.get_object()
+        if encounter.status == Encounter.Status.COMPLETED:
+            return Response({"detail": "Encounter is already marked completed."}, status=status.HTTP_400_BAD_REQUEST)
+        encounter.complete()
+        return Response(EncounterSerializer(encounter).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['get'], url_path='summary')
+    def summary(self, request, pk=None):
+        """Returns consolidated EHR clinical summary for this encounter."""
+        encounter = self.get_object()
+        return Response({
+            "encounter": EncounterSerializer(encounter).data,
+            "clinical_notes_count": encounter.clinical_notes.count(),
+            "diagnoses_count": encounter.diagnoses.count(),
+            "vital_signs_count": encounter.vital_signs.count(),
+        }, status=status.HTTP_200_OK)
+
+
+class ClinicalNoteViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    SOAP Clinical Notes Management (Task 7.2).
+    Captures Subjective, Objective, Assessment, Plan documentation and electronic attestation.
+    """
+    serializer_class = ClinicalNoteSerializer
+    permission_classes = [IsAuthenticated, CanAccessClinicalRecords]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['encounter', 'patient', 'note_type', 'is_signed', 'author']
+    search_fields = ['chief_complaint', 'history_of_present_illness', 'assessment', 'plan']
+    ordering_fields = ['created_at', 'signed_at']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return ClinicalNote.objects.none()
+
+        base_qs = ClinicalNote.objects.select_related(
+            'encounter', 'patient', 'author', 'signed_by'
+        )
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(patient__organization_id=staff.organization_id)
+
+        return ClinicalNote.objects.none()
+
+    def perform_create(self, serializer):
+        serializer.save(author=self.request.user)
+
+    @action(detail=True, methods=['post'], url_path='sign', permission_classes=[IsAuthenticated, CanAccessClinicalRecords, CanSignClinicalNote])
+    def sign_note(self, request, pk=None):
+        """Electronically signs clinical documentation."""
+        note = self.get_object()
+        self.check_object_permissions(request, note)
+        if note.is_signed:
+            return Response({"detail": "This clinical note is already signed."}, status=status.HTTP_400_BAD_REQUEST)
+        note.sign(request.user)
+        return Response(ClinicalNoteSerializer(note).data, status=status.HTTP_200_OK)
+
+
+class DiagnosisViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Clinical Diagnoses & ICD-10 Coding (Task 7.3).
+    Strictly isolated: Accessible to doctors, nurses, and clinical admins.
+    Forbidden for accountants, pharmacists, and receptionists (Task 20 / Task 27.4).
+    """
+    serializer_class = DiagnosisSerializer
+    permission_classes = [IsAuthenticated, CanAccessClinicalRecords]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['encounter', 'patient', 'diagnosed_by', 'code', 'diagnosis_type', 'status']
+    search_fields = ['code', 'description', 'notes', 'patient__first_name', 'patient__last_name']
+    ordering_fields = ['diagnosed_at', 'code', 'diagnosis_type', 'created_at']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return Diagnosis.objects.none()
+
+        base_qs = Diagnosis.objects.select_related('encounter', 'patient', 'diagnosed_by__staff_profile__user')
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(patient__organization_id=staff.organization_id)
+
+        return Diagnosis.objects.none()
+
+    def perform_create(self, serializer):
+        staff = getattr(self.request.user, 'staff_profile', None)
+        doctor = getattr(staff, 'doctor_profile', None) if staff else None
+        if doctor and not serializer.validated_data.get('diagnosed_by'):
+            serializer.save(diagnosed_by=doctor)
+        else:
+            serializer.save()
+
+    @action(detail=True, methods=['post'], url_path='resolve')
+    def resolve_condition(self, request, pk=None):
+        """Marks a clinical condition as resolved."""
+        diagnosis = self.get_object()
+        diagnosis.status = Diagnosis.Status.RESOLVED
+        diagnosis.resolved_date = timezone.now().date()
+        diagnosis.save()
+        return Response(DiagnosisSerializer(diagnosis).data, status=status.HTTP_200_OK)
+
+
+class VitalSignViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Vital Signs History and Recording (Task 7.4).
+    Captures historical measurements (temperature, heart rate, BP, RR, SpO2, BMI).
+    """
+    serializer_class = VitalSignSerializer
+    permission_classes = [IsAuthenticated, CanAccessClinicalRecords]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['encounter', 'patient', 'measured_by']
+    search_fields = ['patient__first_name', 'patient__last_name', 'patient__medical_record_number', 'notes']
+    ordering_fields = ['measured_at', 'created_at']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return VitalSign.objects.none()
+
+        base_qs = VitalSign.objects.select_related('patient', 'encounter', 'measured_by')
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(patient__organization_id=staff.organization_id)
+
+        return VitalSign.objects.none()
+
+    def perform_create(self, serializer):
+        serializer.save(measured_by=self.request.user)
+
 

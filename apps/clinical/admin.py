@@ -6,6 +6,10 @@ from .models import (
     CheckInQueue,
     Admission,
     BedHistory,
+    Encounter,
+    ClinicalNote,
+    Diagnosis,
+    VitalSign,
 )
 
 
@@ -17,6 +21,23 @@ class PatientAllergyInline(admin.TabularInline):
 class PatientMedicalHistoryInline(admin.TabularInline):
     model = PatientMedicalHistory
     extra = 1
+
+
+class ClinicalNoteInline(admin.StackedInline):
+    model = ClinicalNote
+    extra = 0
+    readonly_fields = ['is_signed', 'signed_at', 'signed_by', 'created_at']
+
+
+class DiagnosisInline(admin.TabularInline):
+    model = Diagnosis
+    extra = 0
+
+
+class VitalSignInline(admin.TabularInline):
+    model = VitalSign
+    extra = 0
+    readonly_fields = ['measured_by', 'measured_at']
 
 
 class BedHistoryInline(admin.TabularInline):
@@ -44,9 +65,9 @@ class PatientAllergyAdmin(admin.ModelAdmin):
 
 @admin.register(PatientMedicalHistory)
 class PatientMedicalHistoryAdmin(admin.ModelAdmin):
-    list_display = ['patient', 'condition_name', 'diagnosis_date', 'is_chronic']
+    list_display = ['patient', 'condition_name', 'category', 'relationship', 'diagnosis_date', 'resolution_date', 'is_chronic']
     search_fields = ['patient__first_name', 'patient__last_name', 'condition_name']
-    list_filter = ['is_chronic']
+    list_filter = ['category', 'is_chronic']
 
 
 @admin.register(CheckInQueue)
@@ -82,4 +103,38 @@ class BedHistoryAdmin(admin.ModelAdmin):
     list_filter = ['action', 'assigned_at']
     search_fields = ['admission__admission_number', 'bed__bed_number']
     readonly_fields = ['admission', 'bed', 'assigned_at', 'released_at', 'action', 'assigned_by']
+
+
+@admin.register(Encounter)
+class EncounterAdmin(admin.ModelAdmin):
+    list_display = ['id', 'patient', 'doctor', 'hospital', 'encounter_type', 'status', 'priority', 'start_time', 'end_time']
+    list_filter = ['encounter_type', 'status', 'priority', 'hospital', 'start_time']
+    search_fields = ['patient__first_name', 'patient__last_name', 'reason_for_visit']
+    readonly_fields = ['created_at', 'updated_at']
+    inlines = [ClinicalNoteInline, DiagnosisInline, VitalSignInline]
+
+
+@admin.register(ClinicalNote)
+class ClinicalNoteAdmin(admin.ModelAdmin):
+    list_display = ['patient', 'encounter', 'note_type', 'author', 'is_signed', 'signed_at', 'created_at']
+    list_filter = ['note_type', 'is_signed', 'created_at']
+    search_fields = ['patient__first_name', 'patient__last_name', 'chief_complaint', 'assessment']
+    readonly_fields = ['created_at', 'updated_at']
+
+
+@admin.register(Diagnosis)
+class DiagnosisAdmin(admin.ModelAdmin):
+    list_display = ['patient', 'code', 'description', 'diagnosis_type', 'status', 'diagnosed_by', 'diagnosed_at']
+    list_filter = ['diagnosis_type', 'status', 'coding_system', 'diagnosed_at']
+    search_fields = ['code', 'description', 'patient__first_name', 'patient__last_name']
+    readonly_fields = ['created_at', 'updated_at']
+
+
+@admin.register(VitalSign)
+class VitalSignAdmin(admin.ModelAdmin):
+    list_display = ['patient', 'measured_at', 'blood_pressure', 'heart_rate', 'temperature', 'oxygen_saturation', 'bmi', 'measured_by']
+    list_filter = ['measured_at']
+    search_fields = ['patient__first_name', 'patient__last_name']
+    readonly_fields = ['created_at', 'updated_at']
+
 

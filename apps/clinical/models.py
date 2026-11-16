@@ -157,10 +157,29 @@ class PatientAllergy(AuditableModelMixin, models.Model):
 
 
 class PatientMedicalHistory(AuditableModelMixin, models.Model):
+    class Category(models.TextChoices):
+        CHRONIC = 'chronic', 'Chronic Medical Condition'
+        SURGERY = 'surgery', 'Previous Surgery / Procedure'
+        FAMILY = 'family', 'Family Medical History'
+        SOCIAL = 'social', 'Social / Lifestyle History'
+        OTHER = 'other', 'Other Relevant History'
+
     id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
     patient = models.ForeignKey(Patient, on_delete=models.CASCADE, related_name='medical_histories')
     condition_name = models.CharField(max_length=255, help_text="e.g. Type 2 Diabetes, Hypertension, Asthma")
+    category = models.CharField(
+        max_length=20,
+        choices=Category.choices,
+        default=Category.CHRONIC,
+        help_text="Category of medical history item (Task 7.5)",
+    )
+    relationship = models.CharField(
+        max_length=100,
+        blank=True,
+        help_text="For family history (e.g. Father, Mother, Sibling)",
+    )
     diagnosis_date = models.DateField(null=True, blank=True)
+    resolution_date = models.DateField(null=True, blank=True, help_text="Date resolved or procedure performed")
     is_chronic = models.BooleanField(default=False)
     notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -172,7 +191,7 @@ class PatientMedicalHistory(AuditableModelMixin, models.Model):
         ordering = ['-diagnosis_date', 'condition_name']
 
     def __str__(self):
-        return f"{self.patient.full_name} - {self.condition_name}"
+        return f"{self.patient.full_name} - {self.condition_name} ({self.get_category_display()})"
 
 
 class CheckInQueue(AuditableModelMixin, models.Model):
@@ -487,3 +506,383 @@ class BedHistory(AuditableModelMixin, models.Model):
 
     def __str__(self):
         return f"{self.bed} for {self.admission.admission_number} ({self.get_action_display()})"
+
+
+class Encounter(AuditableModelMixin, models.Model):
+    """
+    Clinical Encounter (Task 7.1).
+    Represents an outpatient visit, inpatient round, or emergency interaction between
+    a patient and doctor/clinical staff.
+    """
+    class EncounterType(models.TextChoices):
+        OUTPATIENT = 'outpatient', 'Outpatient Visit'
+        INPATIENT = 'inpatient', 'Inpatient Round'
+        EMERGENCY = 'emergency', 'Emergency Room Visit'
+        TELEHEALTH = 'telehealth', 'Telehealth / Virtual Visit'
+        FOLLOW_UP = 'follow_up', 'Follow-up Consultation'
+
+    class Status(models.TextChoices):
+        PLANNED = 'planned', 'Planned'
+        IN_PROGRESS = 'in_progress', 'In Progress'
+        COMPLETED = 'completed', 'Completed'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    class Priority(models.TextChoices):
+        ROUTINE = 'routine', 'Routine'
+        URGENT = 'urgent', 'Urgent'
+        EMERGENCY = 'emergency', 'Emergency'
+
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    patient = models.ForeignKey(Patient, on_delete=models.CASCADE, related_name='encounters')
+    doctor = models.ForeignKey(
+        DoctorProfile,
+        on_delete=models.CASCADE,
+        related_name='encounters',
+        help_text="Attending / consulting doctor",
+    )
+    hospital = models.ForeignKey(Hospital, on_delete=models.CASCADE, related_name='encounters')
+    department = models.ForeignKey(
+        Department,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='encounters',
+    )
+    appointment = models.ForeignKey(
+        'scheduling.Appointment',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='encounters',
+    )
+    admission = models.ForeignKey(
+        'clinical.Admission',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='encounters',
+    )
+    encounter_type = models.CharField(
+        max_length=20,
+        choices=EncounterType.choices,
+        default=EncounterType.OUTPATIENT,
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.IN_PROGRESS,
+        db_index=True,
+    )
+    priority = models.CharField(
+        max_length=20,
+        choices=Priority.choices,
+        default=Priority.ROUTINE,
+    )
+    reason_for_visit = models.CharField(
+        max_length=255,
+        blank=True,
+        help_text="Chief complaint or reason for encounter",
+    )
+    start_time = models.DateTimeField(default=timezone.now, db_index=True)
+    end_time = models.DateTimeField(null=True, blank=True)
+    notes = models.TextField(blank=True, help_text="Administrative notes or clinical summary")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Clinical Encounter'
+        verbose_name_plural = 'Clinical Encounters'
+        ordering = ['-start_time']
+        indexes = [
+            models.Index(fields=['patient', 'status']),
+            models.Index(fields=['doctor', 'status']),
+            models.Index(fields=['hospital', 'start_time']),
+        ]
+
+    def clean(self):
+        if self.department_id and self.hospital_id and self.department.hospital_id != self.hospital_id:
+            raise ValidationError({'department': "Selected department does not belong to the specified hospital."})
+        if self.appointment_id and self.appointment.patient_id != self.patient_id:
+            raise ValidationError({'appointment': "Appointment does not belong to the selected patient."})
+        if self.admission_id and self.admission.patient_id != self.patient_id:
+            raise ValidationError({'admission': "Admission does not belong to the selected patient."})
+        if self.end_time and self.end_time < self.start_time:
+            raise ValidationError({'end_time': "Encounter end time cannot be earlier than start time."})
+
+    def complete(self):
+        """Marks encounter as completed with end_time."""
+        self.status = self.Status.COMPLETED
+        if not self.end_time:
+            self.end_time = timezone.now()
+        self.save()
+
+    def __str__(self):
+        return f"Encounter {self.id.hex[:8]} - {self.patient.full_name} ({self.get_encounter_type_display()} / {self.get_status_display()})"
+
+
+class ClinicalNote(AuditableModelMixin, models.Model):
+    """
+    Clinical Documentation / SOAP Notes (Task 7.2).
+    Structured clinical note supporting SOAP format:
+    - Subjective (Chief complaint & History)
+    - Objective (Physical examination)
+    - Assessment (Diagnosis & Clinical synthesis)
+    - Plan (Management, orders, prescriptions, follow-up)
+    """
+    class NoteType(models.TextChoices):
+        CONSULTATION = 'consultation', 'Consultation Note'
+        PROGRESS = 'progress', 'Progress Note'
+        ADMISSION = 'admission', 'Admission Note'
+        DISCHARGE = 'discharge', 'Discharge Summary'
+        PROCEDURE = 'procedure', 'Procedure Note'
+        EMERGENCY = 'emergency', 'Emergency Encounter Note'
+
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    encounter = models.ForeignKey(Encounter, on_delete=models.CASCADE, related_name='clinical_notes')
+    patient = models.ForeignKey(Patient, on_delete=models.CASCADE, related_name='clinical_notes')
+    author = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name='authored_clinical_notes',
+        help_text="Clinician authoring this note",
+    )
+    note_type = models.CharField(
+        max_length=20,
+        choices=NoteType.choices,
+        default=NoteType.CONSULTATION,
+    )
+    # SOAP Structure (Task 7.2)
+    chief_complaint = models.TextField(help_text="Chief complaint reported by patient")
+    history_of_present_illness = models.TextField(
+        blank=True,
+        help_text="History of present illness and relevant medical context",
+    )
+    examination = models.TextField(
+        blank=True,
+        help_text="Physical examination findings and objective observations",
+    )
+    assessment = models.TextField(
+        blank=True,
+        help_text="Clinical assessment and diagnostic synthesis",
+    )
+    plan = models.TextField(
+        blank=True,
+        help_text="Treatment plan, interventions, orders, and follow-up guidance",
+    )
+
+    # Electronic Signature / Attestation
+    is_signed = models.BooleanField(default=False)
+    signed_at = models.DateTimeField(null=True, blank=True)
+    signed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='signed_clinical_notes',
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Clinical Note'
+        verbose_name_plural = 'Clinical Notes'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['encounter', 'created_at']),
+            models.Index(fields=['patient', 'created_at']),
+        ]
+
+    def sign(self, user):
+        """Electronically signs and locks the clinical note."""
+        self.is_signed = True
+        self.signed_at = timezone.now()
+        self.signed_by = user
+        self.save()
+
+    def __str__(self):
+        status_str = "Signed" if self.is_signed else "Draft"
+        return f"{self.get_note_type_display()} for {self.patient.full_name} [{status_str}]"
+
+
+class Diagnosis(AuditableModelMixin, models.Model):
+    """
+    Standardized Clinical Diagnosis (Task 7.3).
+    Supports standardized diagnostic coding (ICD-10, ICD-11, SNOMED-CT).
+    Classifies diagnosis role (Primary, Secondary, Differential, Provisional) and status.
+    """
+    class DiagnosisType(models.TextChoices):
+        PRIMARY = 'primary', 'Primary Diagnosis'
+        SECONDARY = 'secondary', 'Secondary Diagnosis'
+        DIFFERENTIAL = 'differential', 'Differential Diagnosis'
+        PROVISIONAL = 'provisional', 'Provisional Diagnosis'
+
+    class Status(models.TextChoices):
+        ACTIVE = 'active', 'Active'
+        RESOLVED = 'resolved', 'Resolved'
+        CHRONIC = 'chronic', 'Chronic'
+        INACTIVE = 'inactive', 'Inactive'
+        RULED_OUT = 'ruled_out', 'Ruled Out'
+
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    encounter = models.ForeignKey(Encounter, on_delete=models.CASCADE, related_name='diagnoses')
+    patient = models.ForeignKey(Patient, on_delete=models.CASCADE, related_name='diagnoses')
+    diagnosed_by = models.ForeignKey(
+        DoctorProfile,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='diagnosed_conditions',
+    )
+    code = models.CharField(
+        max_length=50,
+        blank=True,
+        db_index=True,
+        help_text="Standardized code, e.g. ICD-10 code (e.g. E11.9, I10, J45.909)",
+    )
+    coding_system = models.CharField(
+        max_length=50,
+        default='ICD-10',
+        help_text="Coding standard e.g. ICD-10, SNOMED-CT",
+    )
+    description = models.CharField(
+        max_length=255,
+        help_text="Clinical diagnosis description (e.g. Essential (primary) hypertension)",
+    )
+    diagnosis_type = models.CharField(
+        max_length=20,
+        choices=DiagnosisType.choices,
+        default=DiagnosisType.PRIMARY,
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+        db_index=True,
+    )
+    diagnosed_at = models.DateTimeField(default=timezone.now, db_index=True)
+    resolved_date = models.DateField(null=True, blank=True)
+    notes = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Diagnosis'
+        verbose_name_plural = 'Diagnoses'
+        ordering = ['-diagnosed_at', 'diagnosis_type']
+        indexes = [
+            models.Index(fields=['patient', 'status']),
+            models.Index(fields=['encounter', 'diagnosis_type']),
+            models.Index(fields=['code']),
+        ]
+
+    def __str__(self):
+        code_str = f" [{self.code}]" if self.code else ""
+        return f"{self.patient.full_name} - {self.description}{code_str} ({self.get_diagnosis_type_display()})"
+
+
+class VitalSign(AuditableModelMixin, models.Model):
+    """
+    Patient Vital Signs (Task 7.4).
+    Tracks temperature, heart rate, blood pressure, respiratory rate, oxygen saturation,
+    height, weight, and calculates BMI.
+    Records measurement author, measurement time, and maintains historical timeline.
+    """
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    patient = models.ForeignKey(Patient, on_delete=models.CASCADE, related_name='vital_signs')
+    encounter = models.ForeignKey(
+        Encounter,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='vital_signs',
+    )
+    measured_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='recorded_vitals',
+        help_text="Staff or clinician who recorded the vital signs",
+    )
+    measured_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    # Core measurements (Task 7.4)
+    temperature = models.DecimalField(
+        max_digits=4,
+        decimal_places=1,
+        null=True,
+        blank=True,
+        help_text="Body temperature in Celsius (°C), e.g. 36.6",
+    )
+    heart_rate = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Heart rate / pulse in beats per minute (bpm)",
+    )
+    systolic_bp = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Systolic blood pressure (mmHg)",
+    )
+    diastolic_bp = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Diastolic blood pressure (mmHg)",
+    )
+    respiratory_rate = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Respiratory rate in breaths per minute",
+    )
+    oxygen_saturation = models.DecimalField(
+        max_digits=4,
+        decimal_places=1,
+        null=True,
+        blank=True,
+        help_text="Oxygen saturation SpO2 percentage, e.g. 98.5",
+    )
+    weight = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Weight in kilograms (kg)",
+    )
+    height = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Height in centimeters (cm)",
+    )
+    notes = models.TextField(blank=True, help_text="Clinical observations or measurement context")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Vital Sign Measurement'
+        verbose_name_plural = 'Vital Sign Measurements'
+        ordering = ['-measured_at']
+        indexes = [
+            models.Index(fields=['patient', 'measured_at']),
+            models.Index(fields=['encounter', 'measured_at']),
+        ]
+
+    @property
+    def blood_pressure(self):
+        if self.systolic_bp is not None and self.diastolic_bp is not None:
+            return f"{self.systolic_bp}/{self.diastolic_bp}"
+        return None
+
+    @property
+    def bmi(self):
+        if self.weight and self.height and self.height > 0:
+            height_m = float(self.height) / 100.0
+            return round(float(self.weight) / (height_m ** 2), 2)
+        return None
+
+    def __str__(self):
+        return f"Vitals for {self.patient.full_name} at {self.measured_at.strftime('%Y-%m-%d %H:%M')}"
+

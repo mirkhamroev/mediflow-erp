@@ -134,6 +134,10 @@ class DoctorProfile(AuditableModelMixin, models.Model):
         verbose_name_plural = 'Doctor Profiles'
         ordering = ['staff_profile__user__full_name', 'created_at']
 
+    @property
+    def user(self):
+        return self.staff_profile.user
+
     def __str__(self):
         return f"Dr. {self.staff_profile.user.full_name} - {self.specialization}"
 
@@ -158,6 +162,10 @@ class NurseProfile(AuditableModelMixin, models.Model):
         verbose_name = 'Nurse Profile'
         verbose_name_plural = 'Nurse Profiles'
         ordering = ['staff_profile__user__full_name', 'created_at']
+
+    @property
+    def user(self):
+        return self.staff_profile.user
 
     def __str__(self):
         return f"Nurse {self.staff_profile.user.full_name}"

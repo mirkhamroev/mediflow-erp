@@ -8,6 +8,10 @@ from .models import (
     CheckInQueue,
     Admission,
     BedHistory,
+    Encounter,
+    ClinicalNote,
+    Diagnosis,
+    VitalSign,
 )
 
 
@@ -25,10 +29,13 @@ class PatientAllergySerializer(serializers.ModelSerializer):
 
 
 class PatientMedicalHistorySerializer(serializers.ModelSerializer):
+    category_display = serializers.CharField(source='get_category_display', read_only=True)
+
     class Meta:
         model = PatientMedicalHistory
         fields = [
-            'id', 'patient', 'condition_name', 'diagnosis_date',
+            'id', 'patient', 'condition_name', 'category', 'category_display',
+            'relationship', 'diagnosis_date', 'resolution_date',
             'is_chronic', 'notes',
             'created_at', 'updated_at',
         ]
@@ -397,4 +404,179 @@ class AdmissionDischargeSerializer(serializers.Serializer):
     )
     discharge_instructions = serializers.CharField(required=False, allow_blank=True, default='')
     discharged_at = serializers.DateTimeField(required=False)
+
+
+class VitalSignSerializer(serializers.ModelSerializer):
+    """
+    Serializer for recording and retrieving patient vital signs (Task 7.4).
+    """
+    patient_name = serializers.CharField(source='patient.full_name', read_only=True)
+    measured_by_name = serializers.CharField(source='measured_by.get_full_name', read_only=True)
+    blood_pressure = serializers.ReadOnlyField()
+    bmi = serializers.ReadOnlyField()
+
+    class Meta:
+        model = VitalSign
+        fields = [
+            'id', 'patient', 'patient_name', 'encounter',
+            'measured_by', 'measured_by_name', 'measured_at',
+            'temperature', 'heart_rate',
+            'systolic_bp', 'diastolic_bp', 'blood_pressure',
+            'respiratory_rate', 'oxygen_saturation',
+            'weight', 'height', 'bmi',
+            'notes', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'measured_by', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        encounter = attrs.get('encounter')
+        patient = attrs.get('patient')
+        if encounter and patient and encounter.patient_id != patient.id:
+            raise serializers.ValidationError({
+                'encounter': "Encounter does not belong to the specified patient."
+            })
+        return attrs
+
+
+class DiagnosisSerializer(serializers.ModelSerializer):
+    """
+    Serializer for clinical diagnoses with ICD-10 coding support (Task 7.3).
+    """
+    patient_name = serializers.CharField(source='patient.full_name', read_only=True)
+    diagnosed_by_name = serializers.CharField(source='diagnosed_by.user.get_full_name', read_only=True)
+    diagnosis_type_display = serializers.CharField(source='get_diagnosis_type_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+
+    class Meta:
+        model = Diagnosis
+        fields = [
+            'id', 'patient', 'patient_name', 'encounter',
+            'diagnosed_by', 'diagnosed_by_name',
+            'code', 'coding_system', 'description',
+            'diagnosis_type', 'diagnosis_type_display',
+            'status', 'status_display',
+            'diagnosed_at', 'resolved_date', 'notes',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        encounter = attrs.get('encounter')
+        patient = attrs.get('patient')
+        if encounter and patient and encounter.patient_id != patient.id:
+            raise serializers.ValidationError({
+                'encounter': "Encounter does not belong to the specified patient."
+            })
+        return attrs
+
+
+class ClinicalNoteSerializer(serializers.ModelSerializer):
+    """
+    Serializer for structured SOAP clinical notes (Task 7.2).
+    """
+    patient_name = serializers.CharField(source='patient.full_name', read_only=True)
+    author_name = serializers.CharField(source='author.get_full_name', read_only=True)
+    signed_by_name = serializers.CharField(source='signed_by.get_full_name', read_only=True)
+    note_type_display = serializers.CharField(source='get_note_type_display', read_only=True)
+
+    class Meta:
+        model = ClinicalNote
+        fields = [
+            'id', 'encounter', 'patient', 'patient_name',
+            'author', 'author_name',
+            'note_type', 'note_type_display',
+            'chief_complaint', 'history_of_present_illness',
+            'examination', 'assessment', 'plan',
+            'is_signed', 'signed_at', 'signed_by', 'signed_by_name',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'author', 'is_signed', 'signed_at', 'signed_by', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        encounter = attrs.get('encounter')
+        patient = attrs.get('patient')
+        if encounter and patient and encounter.patient_id != patient.id:
+            raise serializers.ValidationError({
+                'encounter': "Encounter does not belong to the specified patient."
+            })
+        return attrs
+
+
+class EncounterSerializer(serializers.ModelSerializer):
+    """
+    Detailed Clinical Encounter Serializer including linked notes, diagnoses, and vitals (Task 7.1).
+    """
+    patient_name = serializers.CharField(source='patient.full_name', read_only=True)
+    patient_mrn = serializers.CharField(source='patient.medical_record_number', read_only=True)
+    doctor_name = serializers.CharField(source='doctor.user.get_full_name', read_only=True)
+    hospital_name = serializers.CharField(source='hospital.name', read_only=True)
+    department_name = serializers.CharField(source='department.name', read_only=True)
+    encounter_type_display = serializers.CharField(source='get_encounter_type_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    priority_display = serializers.CharField(source='get_priority_display', read_only=True)
+    clinical_notes = ClinicalNoteSerializer(many=True, read_only=True)
+    diagnoses = DiagnosisSerializer(many=True, read_only=True)
+    vital_signs = VitalSignSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Encounter
+        fields = [
+            'id', 'patient', 'patient_name', 'patient_mrn',
+            'doctor', 'doctor_name',
+            'hospital', 'hospital_name',
+            'department', 'department_name',
+            'appointment', 'admission',
+            'encounter_type', 'encounter_type_display',
+            'status', 'status_display',
+            'priority', 'priority_display',
+            'reason_for_visit',
+            'start_time', 'end_time',
+            'notes',
+            'clinical_notes', 'diagnoses', 'vital_signs',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+
+class EncounterCreateUpdateSerializer(serializers.ModelSerializer):
+    """
+    Serializer for creating and updating clinical encounters (Task 7.1).
+    """
+    class Meta:
+        model = Encounter
+        fields = [
+            'id', 'patient', 'doctor', 'hospital', 'department',
+            'appointment', 'admission', 'encounter_type', 'status',
+            'priority', 'reason_for_visit', 'start_time', 'end_time',
+            'notes',
+        ]
+        read_only_fields = ['id']
+
+    def validate(self, attrs):
+        hospital = attrs.get('hospital') or getattr(self.instance, 'hospital', None)
+        department = attrs.get('department') or getattr(self.instance, 'department', None)
+        patient = attrs.get('patient') or getattr(self.instance, 'patient', None)
+        appointment = attrs.get('appointment') or getattr(self.instance, 'appointment', None)
+        admission = attrs.get('admission') or getattr(self.instance, 'admission', None)
+        start_time = attrs.get('start_time') or getattr(self.instance, 'start_time', None)
+        end_time = attrs.get('end_time') or getattr(self.instance, 'end_time', None)
+
+        if department and hospital and department.hospital_id != hospital.id:
+            raise serializers.ValidationError({
+                'department': "Department does not belong to the specified hospital."
+            })
+        if appointment and patient and appointment.patient_id != patient.id:
+            raise serializers.ValidationError({
+                'appointment': "Appointment does not belong to the selected patient."
+            })
+        if admission and patient and admission.patient_id != patient.id:
+            raise serializers.ValidationError({
+                'admission': "Admission does not belong to the selected patient."
+            })
+        if start_time and end_time and end_time < start_time:
+            raise serializers.ValidationError({
+                'end_time': "Encounter end time cannot be earlier than start time."
+            })
+        return attrs
+
 

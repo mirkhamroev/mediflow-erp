@@ -25,6 +25,10 @@ from .models import (
     CheckInQueue,
     Admission,
     BedHistory,
+    Encounter,
+    ClinicalNote,
+    Diagnosis,
+    VitalSign,
 )
 
 
@@ -128,10 +132,11 @@ class PatientModelsTests(TestCase):
         history = PatientMedicalHistory.objects.create(
             patient=patient,
             condition_name="Type 1 Diabetes",
+            category=PatientMedicalHistory.Category.CHRONIC,
             is_chronic=True,
             diagnosis_date=date(2010, 3, 1),
         )
-        self.assertEqual(str(history), "Alice Wonderland - Type 1 Diabetes")
+        self.assertEqual(str(history), "Alice Wonderland - Type 1 Diabetes (Chronic Medical Condition)")
         self.assertEqual(patient.medical_histories.count(), 1)
 
     def test_admission_and_bed_history_models(self):
@@ -784,4 +789,372 @@ class Phase6CheckInAndAdmissionsAPITests(APITestCase):
 
         res_detail = self.client.get(f"/api/clinical/admissions/{adm_org2.pk}/")
         self.assertEqual(res_detail.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class Phase7EHRAndClinicalRecordsAPITests(APITestCase):
+    def setUp(self):
+        # Organization 1 (Medilink)
+        self.org1 = Organization.objects.create(
+            name="Medilink Health", legal_name="Medilink Health LLC",
+            tax_id="TAX-MLH-01", address="10 Medilink Ave",
+            phone_number="+998901230000", email="info@medilink.com",
+        )
+        self.hosp1 = Hospital.objects.create(
+            organization=self.org1, name="Medilink Central Hospital", code="MCH",
+            phone_number="+998901230010", email="hosp1@medilink.com",
+            address="10 Medilink Ave", city="Tashkent",
+        )
+        self.dept1 = Department.objects.create(hospital=self.hosp1, name="Cardiology", code="CARD")
+
+        # Clinical Doctor
+        self.doctor_user = User.objects.create_user(
+            email="dr.gregory@medilink.com", phone_number="+998901230001",
+            full_name="Gregory House", password="Password123!",
+            role=User.Role.DOCTOR, is_active=True,
+        )
+        self.doctor_staff = StaffProfile.objects.create(
+            user=self.doctor_user, organization=self.org1, hospital=self.hosp1,
+            department=self.dept1, employee_id="DOC-001", hire_date=date(2023, 1, 1),
+        )
+        self.doctor_profile = DoctorProfile.objects.create(
+            staff_profile=self.doctor_staff,
+            specialization="Cardiology",
+            years_of_experience=10,
+            consultation_fee=Decimal("120.00"),
+            license_number="LIC-CARD-001",
+            license_expiry_date=date(2030, 1, 1),
+        )
+
+        # Nurse
+        self.nurse_user = User.objects.create_user(
+            email="nurse.carol@medilink.com", phone_number="+998901230002",
+            full_name="Carol Hathaway", password="Password123!",
+            role=User.Role.NURSE, is_active=True,
+        )
+        self.nurse_staff = StaffProfile.objects.create(
+            user=self.nurse_user, organization=self.org1, hospital=self.hosp1,
+            department=self.dept1, employee_id="NUR-001", hire_date=date(2023, 1, 1),
+        )
+
+        # Non-clinical staff for RBAC tests
+        self.accountant_user = User.objects.create_user(
+            email="acc.bob@medilink.com", phone_number="+998901230003",
+            full_name="Bob Balance", password="Password123!",
+            role=User.Role.ACCOUNTANT, is_active=True,
+        )
+        self.pharmacist_user = User.objects.create_user(
+            email="pharm.phil@medilink.com", phone_number="+998901230004",
+            full_name="Phil Pill", password="Password123!",
+            role=User.Role.PHARMACIST, is_active=True,
+        )
+        self.receptionist_user = User.objects.create_user(
+            email="rec.rita@medilink.com", phone_number="+998901230005",
+            full_name="Rita Desk", password="Password123!",
+            role=User.Role.RECEPTIONIST, is_active=True,
+        )
+
+        # Patient in Org 1
+        self.patient = Patient.objects.create(
+            organization=self.org1, primary_hospital=self.hosp1,
+            first_name="Arthur", last_name="Dent", dob=date(1980, 5, 12),
+            gender=Patient.Gender.MALE, blood_type=Patient.BloodType.O_POS,
+            phone_number="+998907778899",
+        )
+
+        # Organization 2 (Apex)
+        self.org2 = Organization.objects.create(
+            name="Apex Health", legal_name="Apex Health LLC",
+            tax_id="TAX-APX-02", address="20 Apex Way",
+            phone_number="+998908880000", email="info@apex.com",
+        )
+        self.hosp2 = Hospital.objects.create(
+            organization=self.org2, name="Apex Memorial", code="APXM",
+            phone_number="+998901230020", email="hosp2@apex.com",
+            address="20 Apex Way", city="Samarkand",
+        )
+        self.dept2 = Department.objects.create(hospital=self.hosp2, name="Internal Medicine", code="IMED")
+        self.doctor_user_org2 = User.objects.create_user(
+            email="dr.apex@apex.com", phone_number="+998908880001",
+            full_name="Apex Doctor", password="Password123!",
+            role=User.Role.DOCTOR, is_active=True,
+        )
+        self.staff_org2 = StaffProfile.objects.create(
+            user=self.doctor_user_org2, organization=self.org2, hospital=self.hosp2,
+            department=self.dept2, employee_id="DOC-APX-01", hire_date=date(2023, 1, 1),
+        )
+        self.doctor_profile_org2 = DoctorProfile.objects.create(
+            staff_profile=self.staff_org2,
+            specialization="Internal Medicine",
+            years_of_experience=8,
+            consultation_fee=Decimal("110.00"),
+            license_number="LIC-APX-001",
+            license_expiry_date=date(2030, 1, 1),
+        )
+        self.patient_org2 = Patient.objects.create(
+            organization=self.org2, primary_hospital=self.hosp2,
+            first_name="Ford", last_name="Prefect", dob=date(1978, 3, 15),
+            gender=Patient.Gender.MALE, blood_type=Patient.BloodType.A_POS,
+            phone_number="+998909990011",
+        )
+
+    def test_encounter_creation_and_completion_lifecycle(self):
+        """Task 7.1: Doctor creates clinical encounter and marks it completed."""
+        self.client.force_authenticate(user=self.doctor_user)
+        payload = {
+            "patient": str(self.patient.pk),
+            "doctor": str(self.doctor_profile.pk),
+            "hospital": str(self.hosp1.pk),
+            "department": str(self.dept1.pk),
+            "encounter_type": Encounter.EncounterType.OUTPATIENT,
+            "priority": Encounter.Priority.ROUTINE,
+            "reason_for_visit": "Persistent chest tightness during exertion",
+        }
+        res_create = self.client.post("/api/clinical/encounters/", payload)
+        self.assertEqual(res_create.status_code, status.HTTP_201_CREATED)
+        encounter_id = res_create.data["id"]
+
+        encounter = Encounter.objects.get(pk=encounter_id)
+        self.assertEqual(encounter.status, Encounter.Status.IN_PROGRESS)
+        self.assertIsNone(encounter.end_time)
+
+        # Complete encounter
+        res_complete = self.client.post(f"/api/clinical/encounters/{encounter_id}/complete/")
+        self.assertEqual(res_complete.status_code, status.HTTP_200_OK)
+        encounter.refresh_from_db()
+        self.assertEqual(encounter.status, Encounter.Status.COMPLETED)
+        self.assertIsNotNone(encounter.end_time)
+
+    def test_clinical_soap_note_creation_and_signing(self):
+        """Task 7.2: Doctor creates structured SOAP note and electronically signs it."""
+        encounter = Encounter.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            hospital=self.hosp1, department=self.dept1,
+            encounter_type=Encounter.EncounterType.OUTPATIENT,
+        )
+
+        self.client.force_authenticate(user=self.doctor_user)
+        payload = {
+            "encounter": str(encounter.pk),
+            "patient": str(self.patient.pk),
+            "note_type": ClinicalNote.NoteType.CONSULTATION,
+            "chief_complaint": "Severe retrosternal chest pain radiating to left shoulder",
+            "history_of_present_illness": "Patient reports pain started 2 hours ago after running upstairs.",
+            "examination": "BP 145/90, HR 88 regular, heart sounds S1 S2 normal, no murmurs.",
+            "assessment": "Likely stable angina pectoris, rule out acute coronary syndrome.",
+            "plan": "Perform 12-lead ECG, troponin I level, prescribe sublingual nitroglycerin PRN.",
+        }
+        res_note = self.client.post("/api/clinical/clinical-notes/", payload)
+        self.assertEqual(res_note.status_code, status.HTTP_201_CREATED)
+        note_id = res_note.data["id"]
+
+        note = ClinicalNote.objects.get(pk=note_id)
+        self.assertEqual(note.author, self.doctor_user)
+        self.assertFalse(note.is_signed)
+
+        # Electronically sign the note
+        res_sign = self.client.post(f"/api/clinical/clinical-notes/{note_id}/sign/")
+        self.assertEqual(res_sign.status_code, status.HTTP_200_OK)
+        note.refresh_from_db()
+        self.assertTrue(note.is_signed)
+        self.assertEqual(note.signed_by, self.doctor_user)
+        self.assertIsNotNone(note.signed_at)
+
+        # Attempting to sign again returns 400 Bad Request
+        res_re_sign = self.client.post(f"/api/clinical/clinical-notes/{note_id}/sign/")
+        self.assertEqual(res_re_sign.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_diagnosis_creation_icd10_and_resolution(self):
+        """Task 7.3: Standardized ICD-10 diagnosis recording and condition resolution."""
+        encounter = Encounter.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            hospital=self.hosp1, department=self.dept1,
+        )
+
+        self.client.force_authenticate(user=self.doctor_user)
+        payload = {
+            "encounter": str(encounter.pk),
+            "patient": str(self.patient.pk),
+            "code": "I20.9",
+            "coding_system": "ICD-10",
+            "description": "Angina pectoris, unspecified",
+            "diagnosis_type": Diagnosis.DiagnosisType.PRIMARY,
+            "status": Diagnosis.Status.ACTIVE,
+            "notes": "Patient advised rest and nitrate therapy",
+        }
+        res_diag = self.client.post("/api/clinical/diagnoses/", payload)
+        self.assertEqual(res_diag.status_code, status.HTTP_201_CREATED)
+        diag_id = res_diag.data["id"]
+
+        diagnosis = Diagnosis.objects.get(pk=diag_id)
+        self.assertEqual(diagnosis.code, "I20.9")
+        self.assertEqual(diagnosis.diagnosis_type, Diagnosis.DiagnosisType.PRIMARY)
+        self.assertEqual(diagnosis.status, Diagnosis.Status.ACTIVE)
+        self.assertIsNone(diagnosis.resolved_date)
+
+        # Resolve condition
+        res_resolve = self.client.post(f"/api/clinical/diagnoses/{diag_id}/resolve/")
+        self.assertEqual(res_resolve.status_code, status.HTTP_200_OK)
+        diagnosis.refresh_from_db()
+        self.assertEqual(diagnosis.status, Diagnosis.Status.RESOLVED)
+        self.assertIsNotNone(diagnosis.resolved_date)
+
+    def test_vital_signs_recording_bmi_and_timeline(self):
+        """Task 7.4: Vital signs tracking (temperature, BP, HR, RR, SpO2, weight, height, BMI)."""
+        encounter = Encounter.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            hospital=self.hosp1, department=self.dept1,
+        )
+
+        self.client.force_authenticate(user=self.nurse_user)
+        payload = {
+            "patient": str(self.patient.pk),
+            "encounter": str(encounter.pk),
+            "temperature": "36.8",
+            "heart_rate": 74,
+            "systolic_bp": 120,
+            "diastolic_bp": 80,
+            "respiratory_rate": 16,
+            "oxygen_saturation": "98.5",
+            "weight": "72.00",
+            "height": "178.00",
+            "notes": "Patient seated, resting for 5 minutes prior to measurement",
+        }
+        res_vitals = self.client.post("/api/clinical/vitals/", payload)
+        self.assertEqual(res_vitals.status_code, status.HTTP_201_CREATED)
+
+        vital_id = res_vitals.data["id"]
+        vital = VitalSign.objects.get(pk=vital_id)
+        self.assertEqual(vital.measured_by, self.nurse_user)
+        self.assertEqual(vital.blood_pressure, "120/80")
+        # BMI = 72 / (1.78 ^ 2) = 22.72
+        self.assertEqual(vital.bmi, 22.72)
+        self.assertEqual(Decimal(str(res_vitals.data["temperature"])), Decimal("36.8"))
+
+    def test_patient_medical_history_category_options(self):
+        """Task 7.5: Categorized medical history (chronic, surgery, family, social, other)."""
+        self.client.force_authenticate(user=self.doctor_user)
+        payload = {
+            "patient": str(self.patient.pk),
+            "condition_name": "Coronary Artery Disease in Father",
+            "category": PatientMedicalHistory.Category.FAMILY,
+            "relationship": "Father",
+            "diagnosis_date": "2015-06-10",
+            "is_chronic": True,
+            "notes": "Father suffered myocardial infarction at age 58",
+        }
+        res_med = self.client.post("/api/clinical/medical-histories/", payload)
+        self.assertEqual(res_med.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_med.data["category"], "family")
+        self.assertEqual(res_med.data["category_display"], "Family Medical History")
+        self.assertEqual(res_med.data["relationship"], "Father")
+
+    def test_encounter_summary_endpoint(self):
+        """EHR Encounter summary aggregates notes, diagnoses, and vitals."""
+        encounter = Encounter.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            hospital=self.hosp1, department=self.dept1,
+        )
+        ClinicalNote.objects.create(
+            encounter=encounter, patient=self.patient, author=self.doctor_user,
+            chief_complaint="Chest pain",
+        )
+        Diagnosis.objects.create(
+            encounter=encounter, patient=self.patient, code="I20.9",
+            description="Angina pectoris",
+        )
+        VitalSign.objects.create(
+            encounter=encounter, patient=self.patient, measured_by=self.nurse_user,
+            temperature=Decimal("37.0"), systolic_bp=125, diastolic_bp=82,
+        )
+
+        self.client.force_authenticate(user=self.doctor_user)
+        res = self.client.get(f"/api/clinical/encounters/{encounter.pk}/summary/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["clinical_notes_count"], 1)
+        self.assertEqual(res.data["diagnoses_count"], 1)
+        self.assertEqual(res.data["vital_signs_count"], 1)
+
+    def test_rbac_strict_isolation_for_ehr_records(self):
+        """
+        Phase 20 & 27.4 Security Enforcement:
+        - Doctor & Nurse -> Clinical records: 200/201 (YES)
+        - Accountant -> Diagnosis, Clinical Notes, Encounters: 403 Forbidden (NO)
+        - Pharmacist -> Diagnosis, Clinical Notes: 403 Forbidden (NO)
+        - Receptionist -> Diagnosis, Clinical Notes: 403 Forbidden (NO)
+        """
+        encounter = Encounter.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            hospital=self.hosp1, department=self.dept1,
+        )
+        note = ClinicalNote.objects.create(
+            encounter=encounter, patient=self.patient, author=self.doctor_user,
+            chief_complaint="Confidential clinical notes",
+        )
+        diagnosis = Diagnosis.objects.create(
+            encounter=encounter, patient=self.patient, code="I20.9",
+            description="Angina pectoris",
+        )
+        vital = VitalSign.objects.create(
+            encounter=encounter, patient=self.patient, measured_by=self.nurse_user,
+            temperature=Decimal("36.6"),
+        )
+
+        # 1. Doctor has access
+        self.client.force_authenticate(user=self.doctor_user)
+        self.assertEqual(self.client.get("/api/clinical/encounters/").status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.get("/api/clinical/clinical-notes/").status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.get("/api/clinical/diagnoses/").status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.get("/api/clinical/vitals/").status_code, status.HTTP_200_OK)
+
+        # 2. Nurse has access
+        self.client.force_authenticate(user=self.nurse_user)
+        self.assertEqual(self.client.get("/api/clinical/diagnoses/").status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.get("/api/clinical/vitals/").status_code, status.HTTP_200_OK)
+
+        # 3. Accountant strictly denied access to clinical diagnoses, notes, encounters
+        self.client.force_authenticate(user=self.accountant_user)
+        self.assertEqual(self.client.get("/api/clinical/encounters/").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get("/api/clinical/clinical-notes/").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get("/api/clinical/diagnoses/").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get("/api/clinical/vitals/").status_code, status.HTTP_403_FORBIDDEN)
+
+        # 4. Pharmacist strictly denied access to diagnoses and clinical notes
+        self.client.force_authenticate(user=self.pharmacist_user)
+        self.assertEqual(self.client.get("/api/clinical/clinical-notes/").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get("/api/clinical/diagnoses/").status_code, status.HTTP_403_FORBIDDEN)
+
+        # 5. Receptionist strictly denied access to diagnoses and clinical notes
+        self.client.force_authenticate(user=self.receptionist_user)
+        self.assertEqual(self.client.get("/api/clinical/clinical-notes/").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get("/api/clinical/diagnoses/").status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_multi_tenant_isolation_on_ehr_records(self):
+        """Cross-organization isolation: Dr. House in Org 1 cannot view records in Org 2."""
+        encounter_org2 = Encounter.objects.create(
+            patient=self.patient_org2, doctor=self.doctor_profile_org2,
+            hospital=self.hosp2, department=self.dept2,
+            reason_for_visit="Apex confidential encounter",
+        )
+        note_org2 = ClinicalNote.objects.create(
+            encounter=encounter_org2, patient=self.patient_org2,
+            author=self.doctor_user_org2, chief_complaint="Org 2 complaint",
+        )
+        diagnosis_org2 = Diagnosis.objects.create(
+            encounter=encounter_org2, patient=self.patient_org2,
+            code="E11.9", description="Type 2 diabetes mellitus",
+        )
+
+        self.client.force_authenticate(user=self.doctor_user)
+
+        # Detail fetch gives 404
+        self.assertEqual(self.client.get(f"/api/clinical/encounters/{encounter_org2.pk}/").status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.get(f"/api/clinical/clinical-notes/{note_org2.pk}/").status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.get(f"/api/clinical/diagnoses/{diagnosis_org2.pk}/").status_code, status.HTTP_404_NOT_FOUND)
+
+        # List fetch excludes foreign organization items
+        res_list = self.client.get("/api/clinical/encounters/")
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        ids = [item["id"] for item in res_list.data["results"]]
+        self.assertNotIn(str(encounter_org2.pk), ids)
+
 
