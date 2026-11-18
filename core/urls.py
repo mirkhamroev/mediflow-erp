@@ -22,6 +22,7 @@ from apps.audit.urls import urlpatterns as audit_urls
 from apps.clinical.urls import urlpatterns as clinical_urls
 from apps.scheduling.urls import urlpatterns as scheduling_urls
 from apps.inventory.urls import urlpatterns as inventory_urls
+from apps.finance.urls import urlpatterns as finance_urls
 from rest_framework import permissions
 from drf_yasg.views import get_schema_view
 from drf_yasg import openapi
@@ -53,5 +54,6 @@ urlpatterns = [
     path('api/clinical/', include(clinical_urls)),
     path('api/scheduling/', include(scheduling_urls)),
     path('api/inventory/', include(inventory_urls)),
+    path('api/finance/', include(finance_urls)),
 
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
