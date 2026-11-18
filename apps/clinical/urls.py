@@ -9,6 +9,11 @@ from .views import (
     ClinicalNoteViewSet,
     DiagnosisViewSet,
     VitalSignViewSet,
+    MedicationFormViewSet,
+    DosageUnitViewSet,
+    MedicationViewSet,
+    PrescriptionViewSet,
+    PrescriptionItemViewSet,
 )
 
 router = DefaultRouter()
@@ -21,6 +26,11 @@ router.register(r'encounters', EncounterViewSet, basename='encounter')
 router.register(r'clinical-notes', ClinicalNoteViewSet, basename='clinical-note')
 router.register(r'diagnoses', DiagnosisViewSet, basename='diagnosis')
 router.register(r'vitals', VitalSignViewSet, basename='vital-sign')
+router.register(r'medication-forms', MedicationFormViewSet, basename='medication-form')
+router.register(r'dosage-units', DosageUnitViewSet, basename='dosage-unit')
+router.register(r'medications', MedicationViewSet, basename='medication')
+router.register(r'prescriptions', PrescriptionViewSet, basename='prescription')
+router.register(r'prescription-items', PrescriptionItemViewSet, basename='prescription-item')
 
 urlpatterns = router.urls
 

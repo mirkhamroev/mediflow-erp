@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 
 from rest_framework import viewsets, filters, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.permissions import IsAuthenticated, BasePermission
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
@@ -23,6 +24,11 @@ from .models import (
     ClinicalNote,
     Diagnosis,
     VitalSign,
+    MedicationForm,
+    DosageUnit,
+    Medication,
+    Prescription,
+    PrescriptionItem,
 )
 from .serializers import (
     PatientCreateUpdateSerializer,
@@ -44,6 +50,13 @@ from .serializers import (
     ClinicalNoteSerializer,
     DiagnosisSerializer,
     VitalSignSerializer,
+    MedicationFormSerializer,
+    DosageUnitSerializer,
+    MedicationSerializer,
+    PrescriptionItemSerializer,
+    PrescriptionSerializer,
+    PrescriptionCreateSerializer,
+    PrescriptionCancelSerializer,
 )
 
 
@@ -131,6 +144,62 @@ class CanSignClinicalNote(BasePermission):
         if user.is_superuser or user.role in ['admin', 'super_admin', 'doctor']:
             return True
         return obj.author_id == user.id
+
+
+class CanManageMedicationCatalog(BasePermission):
+    """
+    Medication catalog can be viewed by Clinical, Pharmacy, and Administrative staff.
+    Modifications are restricted to Pharmacists, Doctors, and Administrators.
+    """
+    message = "You do not have permission to manage medication catalog records."
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return False
+        if user.is_superuser or user.role in ['admin', 'super_admin']:
+            return True
+        if request.method in ['GET', 'HEAD', 'OPTIONS']:
+            if user.role in ['doctor', 'nurse', 'pharmacist']:
+                return True
+            if hasattr(user, 'has_role'):
+                return user.has_role('doctor', 'nurse', 'pharmacist')
+            return False
+        if user.role in ['doctor', 'pharmacist']:
+            return True
+        if hasattr(user, 'has_role'):
+            return user.has_role('doctor', 'pharmacist')
+        return False
+
+
+class CanAccessPrescriptions(BasePermission):
+    """
+    Prescriptions can be viewed by Doctors, Nurses, Pharmacists, and Administrators.
+    Creation and modification are strictly restricted to Doctors and Administrators.
+    Strictly forbidden for Receptionists and Accountants (Tasks 20.2 / 20.3 / 27.4).
+    """
+    message = "You do not have permission to access patient prescriptions."
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return False
+        if user.is_superuser or user.role in ['admin', 'super_admin']:
+            return True
+        if user.role in ['accountant', 'receptionist']:
+            return False
+        if request.method in ['GET', 'HEAD', 'OPTIONS']:
+            if user.role in ['doctor', 'nurse', 'pharmacist']:
+                return True
+            if hasattr(user, 'has_role'):
+                return user.has_role('doctor', 'nurse', 'pharmacist')
+            return False
+        # Writes (POST, PUT, PATCH, DELETE) require doctor or admin role
+        if user.role in ['doctor']:
+            return True
+        if hasattr(user, 'has_role'):
+            return user.has_role('doctor')
+        return False
 
 
 class PatientViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
@@ -835,5 +904,172 @@ class VitalSignViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(measured_by=self.request.user)
+
+
+class MedicationFormViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Dosage Form Catalog ViewSet (Task 8.1).
+    """
+    queryset = MedicationForm.objects.all()
+    serializer_class = MedicationFormSerializer
+    permission_classes = [IsAuthenticated, CanManageMedicationCatalog]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['is_active']
+    search_fields = ['name', 'code', 'description']
+    ordering_fields = ['name', 'code', 'created_at']
+
+
+class DosageUnitViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Measurement Unit Catalog ViewSet (Task 8.1).
+    """
+    queryset = DosageUnit.objects.all()
+    serializer_class = DosageUnitSerializer
+    permission_classes = [IsAuthenticated, CanManageMedicationCatalog]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['is_active']
+    search_fields = ['name', 'symbol', 'description']
+    ordering_fields = ['name', 'symbol', 'created_at']
+
+
+class MedicationViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Master Medication Catalog ViewSet (Task 8.1).
+    """
+    serializer_class = MedicationSerializer
+    permission_classes = [IsAuthenticated, CanManageMedicationCatalog]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['form', 'dosage_unit', 'route', 'is_controlled_substance', 'requires_prescription', 'is_active']
+    search_fields = ['name', 'generic_name', 'code', 'manufacturer']
+    ordering_fields = ['name', 'generic_name', 'created_at']
+
+    def get_queryset(self):
+        return Medication.objects.select_related('form', 'dosage_unit').all()
+
+
+class PrescriptionViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Prescription Management ViewSet (Task 8.2).
+    Lifecycle transitions: DRAFT -> ISSUED -> DISPENSING -> DISPENSED / CANCELLED / EXPIRED (Task 8.3).
+    Immutable protections & Auditing (Task 8.4).
+    """
+    permission_classes = [IsAuthenticated, CanAccessPrescriptions]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['patient', 'doctor', 'encounter', 'status']
+    search_fields = [
+        'prescription_number', 'patient__first_name', 'patient__last_name',
+        'patient__medical_record_number', 'notes',
+        'items__medication__name', 'items__medication__generic_name',
+    ]
+    ordering_fields = ['created_at', 'issued_at', 'status']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return Prescription.objects.none()
+
+        base_qs = Prescription.objects.select_related(
+            'patient', 'doctor__staff_profile__user', 'encounter', 'cancelled_by'
+        ).prefetch_related('items__medication__form')
+
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(patient__organization_id=staff.organization_id)
+
+        return Prescription.objects.none()
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return PrescriptionCreateSerializer
+        elif self.action == 'cancel':
+            return PrescriptionCancelSerializer
+        return PrescriptionSerializer
+
+    def perform_create(self, serializer):
+        doctor = None
+        staff = getattr(self.request.user, 'staff_profile', None)
+        if staff:
+            doctor = getattr(staff, 'doctor_profile', None)
+        if doctor and not serializer.validated_data.get('doctor'):
+            serializer.save(doctor=doctor)
+        else:
+            serializer.save()
+
+    @action(detail=True, methods=['post'], url_path='issue')
+    def issue(self, request, pk=None):
+        """
+        Transitions prescription from DRAFT to ISSUED (Task 8.3).
+        Validates medication items exist and seals prescription.
+        """
+        prescription = self.get_object()
+        if not (request.user.is_superuser or request.user.role in ['doctor', 'admin']):
+            return Response(
+                {"detail": "Only doctors or administrators can issue a prescription."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        try:
+            prescription.issue(request.user)
+        except DjangoValidationError as e:
+            return Response({"detail": e.messages if hasattr(e, 'messages') else str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(PrescriptionSerializer(prescription).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='cancel')
+    def cancel(self, request, pk=None):
+        """
+        Cancels prescription with recorded reason and user audit (Task 8.3 & 8.4).
+        """
+        prescription = self.get_object()
+        if not (request.user.is_superuser or request.user.role in ['doctor', 'admin']):
+            return Response(
+                {"detail": "Only doctors or administrators can cancel a prescription."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        serializer = PrescriptionCancelSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        reason = serializer.validated_data['reason']
+
+        try:
+            prescription.cancel(request.user, reason)
+        except DjangoValidationError as e:
+            return Response({"detail": e.messages if hasattr(e, 'messages') else str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(PrescriptionSerializer(prescription).data, status=status.HTTP_200_OK)
+
+
+class PrescriptionItemViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
+    """
+    Prescription Items ViewSet (Task 8.2).
+    """
+    serializer_class = PrescriptionItemSerializer
+    permission_classes = [IsAuthenticated, CanAccessPrescriptions]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_fields = ['prescription', 'medication', 'is_dispensed']
+    search_fields = ['medication__name', 'medication__generic_name', 'dose', 'instructions']
+    ordering_fields = ['created_at']
+
+    def get_queryset(self):
+        user = self.request.user
+        if not (user and user.is_authenticated and user.is_active):
+            return PrescriptionItem.objects.none()
+
+        base_qs = PrescriptionItem.objects.select_related('prescription', 'medication__form')
+        if user.is_superuser or user.role == 'super_admin':
+            return base_qs.all()
+
+        staff = getattr(user, 'staff_profile', None)
+        if staff and staff.organization_id:
+            return base_qs.filter(prescription__patient__organization_id=staff.organization_id)
+
+        return PrescriptionItem.objects.none()
+
+    def perform_destroy(self, instance):
+        if instance.prescription.status != Prescription.Status.DRAFT:
+            raise DRFValidationError("Cannot delete items from a finalized prescription.")
+        instance.delete()
+
 
 

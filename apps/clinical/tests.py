@@ -29,6 +29,11 @@ from .models import (
     ClinicalNote,
     Diagnosis,
     VitalSign,
+    MedicationForm,
+    DosageUnit,
+    Medication,
+    Prescription,
+    PrescriptionItem,
 )
 
 
@@ -1156,5 +1161,310 @@ class Phase7EHRAndClinicalRecordsAPITests(APITestCase):
         self.assertEqual(res_list.status_code, status.HTTP_200_OK)
         ids = [item["id"] for item in res_list.data["results"]]
         self.assertNotIn(str(encounter_org2.pk), ids)
+
+
+class Phase8MedicationAndPrescriptionAPITests(APITestCase):
+    def setUp(self):
+        # Organization 1 (Medilink)
+        self.org1 = Organization.objects.create(
+            name="Medilink Health", legal_name="Medilink Health LLC",
+            tax_id="TAX-RX-01", address="10 Medilink Ave",
+            phone_number="+998901230000", email="rx@medilink.com",
+        )
+        self.hosp1 = Hospital.objects.create(
+            organization=self.org1, name="Medilink Central Hospital", code="MCH-RX",
+            phone_number="+998901230010", email="hosp1.rx@medilink.com",
+            address="10 Medilink Ave", city="Tashkent",
+        )
+        self.dept1 = Department.objects.create(hospital=self.hosp1, name="Internal Medicine", code="IMED-RX")
+
+        # Doctor
+        self.doctor_user = User.objects.create_user(
+            email="dr.who@medilink.com", phone_number="+998901230011",
+            full_name="Dr. Who", password="Password123!",
+            role=User.Role.DOCTOR, is_active=True,
+        )
+        self.doctor_staff = StaffProfile.objects.create(
+            user=self.doctor_user, organization=self.org1, hospital=self.hosp1,
+            department=self.dept1, employee_id="DOC-RX-1", hire_date=date(2023, 1, 1),
+        )
+        self.doctor_profile = DoctorProfile.objects.create(
+            staff_profile=self.doctor_staff, specialization="Internal Medicine",
+            years_of_experience=12, consultation_fee=Decimal("100.00"),
+            license_number="LIC-RX-001", license_expiry_date=date(2030, 1, 1),
+        )
+
+        # Pharmacist
+        self.pharmacist_user = User.objects.create_user(
+            email="pharm.alice@medilink.com", phone_number="+998901230012",
+            full_name="Alice Dispenser", password="Password123!",
+            role=User.Role.PHARMACIST, is_active=True,
+        )
+        self.pharmacist_staff = StaffProfile.objects.create(
+            user=self.pharmacist_user, organization=self.org1, hospital=self.hosp1,
+            department=self.dept1, employee_id="PHARM-RX-1", hire_date=date(2023, 1, 1),
+        )
+
+        # Nurse
+        self.nurse_user = User.objects.create_user(
+            email="nurse.jackie@medilink.com", phone_number="+998901230013",
+            full_name="Jackie Peyton", password="Password123!",
+            role=User.Role.NURSE, is_active=True,
+        )
+        self.nurse_staff = StaffProfile.objects.create(
+            user=self.nurse_user, organization=self.org1, hospital=self.hosp1,
+            department=self.dept1, employee_id="NUR-RX-1", hire_date=date(2023, 1, 1),
+        )
+
+        # Accountant and Receptionist for RBAC tests
+        self.accountant_user = User.objects.create_user(
+            email="acc.clara@medilink.com", phone_number="+998901230014",
+            full_name="Clara Ledger", password="Password123!",
+            role=User.Role.ACCOUNTANT, is_active=True,
+        )
+        self.receptionist_user = User.objects.create_user(
+            email="rec.rose@medilink.com", phone_number="+998901230015",
+            full_name="Rose Tyler", password="Password123!",
+            role=User.Role.RECEPTIONIST, is_active=True,
+        )
+
+        # Patient & Encounter
+        self.patient = Patient.objects.create(
+            organization=self.org1, primary_hospital=self.hosp1,
+            first_name="Rory", last_name="Williams", dob=date(1989, 7, 7),
+            gender=Patient.Gender.MALE, blood_type=Patient.BloodType.B_POS,
+            phone_number="+998901230016",
+        )
+        self.encounter = Encounter.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            hospital=self.hosp1, department=self.dept1,
+            reason_for_visit="Bacterial respiratory infection",
+        )
+
+        # Medication Catalog (Forms & Units)
+        self.form_tab = MedicationForm.objects.create(name="Tablet", code="TAB")
+        self.form_syr = MedicationForm.objects.create(name="Syrup", code="SYR")
+        self.form_inj = MedicationForm.objects.create(name="Injection", code="INJ")
+        self.unit_mg = DosageUnit.objects.create(name="Milligram", symbol="mg")
+        self.unit_ml = DosageUnit.objects.create(name="Milliliter", symbol="ml")
+
+        self.med_amox = Medication.objects.create(
+            name="Amoxil", generic_name="Amoxicillin", code="J01CA04",
+            form=self.form_tab, strength="500mg", dosage_unit=self.unit_mg,
+            route=Medication.Route.ORAL, manufacturer="GlaxoSmithKline",
+        )
+        self.med_para = Medication.objects.create(
+            name="Panadol Syrup", generic_name="Paracetamol", code="N02BE01",
+            form=self.form_syr, strength="120mg/5ml", dosage_unit=self.unit_mg,
+            route=Medication.Route.ORAL, manufacturer="Haleon",
+        )
+
+        # Organization 2 (Apex)
+        self.org2 = Organization.objects.create(
+            name="Apex Health", legal_name="Apex Health LLC",
+            tax_id="TAX-RX-02", address="20 Apex Way",
+            phone_number="+998908880000", email="rx@apex.com",
+        )
+        self.hosp2 = Hospital.objects.create(
+            organization=self.org2, name="Apex Memorial", code="APXM-RX",
+            phone_number="+998908880010", email="hosp2.rx@apex.com",
+            address="20 Apex Way", city="Samarkand",
+        )
+        self.dept2 = Department.objects.create(hospital=self.hosp2, name="Cardiology", code="CARD-RX")
+        self.doctor_user_org2 = User.objects.create_user(
+            email="dr.apex@apex.com", phone_number="+998908880011",
+            full_name="Apex Physician", password="Password123!",
+            role=User.Role.DOCTOR, is_active=True,
+        )
+        self.doctor_staff_org2 = StaffProfile.objects.create(
+            user=self.doctor_user_org2, organization=self.org2, hospital=self.hosp2,
+            department=self.dept2, employee_id="DOC-APX-RX", hire_date=date(2023, 1, 1),
+        )
+        self.doctor_profile_org2 = DoctorProfile.objects.create(
+            staff_profile=self.doctor_staff_org2, specialization="Cardiology",
+            years_of_experience=10, consultation_fee=Decimal("120.00"),
+            license_number="LIC-APX-RX", license_expiry_date=date(2030, 1, 1),
+        )
+        self.patient_org2 = Patient.objects.create(
+            organization=self.org2, primary_hospital=self.hosp2,
+            first_name="Amy", last_name="Pond", dob=date(1989, 5, 5),
+            gender=Patient.Gender.FEMALE, blood_type=Patient.BloodType.O_POS,
+            phone_number="+998908880012",
+        )
+        self.encounter_org2 = Encounter.objects.create(
+            patient=self.patient_org2, doctor=self.doctor_profile_org2,
+            hospital=self.hosp2, department=self.dept2,
+            reason_for_visit="Apex Consultation",
+        )
+
+    def test_medication_catalog_forms_units_and_medications(self):
+        """Task 8.1: Master medication catalog retrieval, form filtering and dosage units."""
+        self.client.force_authenticate(user=self.pharmacist_user)
+
+        res_forms = self.client.get("/api/clinical/medication-forms/")
+        self.assertEqual(res_forms.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(res_forms.data["results"]), 3)
+
+        res_meds = self.client.get(f"/api/clinical/medications/?form={self.form_tab.pk}")
+        self.assertEqual(res_meds.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_meds.data["results"]), 1)
+        self.assertEqual(res_meds.data["results"][0]["name"], "Amoxil")
+        self.assertEqual(res_meds.data["results"][0]["form_name"], "Tablet")
+
+    def test_prescription_creation_with_inline_items(self):
+        """Task 8.2: Doctor creates prescription with inline medication items."""
+        self.client.force_authenticate(user=self.doctor_user)
+        payload = {
+            "patient": str(self.patient.pk),
+            "doctor": str(self.doctor_profile.pk),
+            "encounter": str(self.encounter.pk),
+            "notes": "Take full antibiotic course even if feeling better.",
+            "items": [
+                {
+                    "medication": str(self.med_amox.pk),
+                    "dose": "500mg",
+                    "frequency": "TID (3 times a day)",
+                    "duration": "7 days",
+                    "quantity": 21,
+                    "instructions": "Take with meals",
+                },
+                {
+                    "medication": str(self.med_para.pk),
+                    "dose": "10ml",
+                    "frequency": "Q6H PRN (every 6 hours as needed)",
+                    "duration": "3 days",
+                    "quantity": 1,
+                    "instructions": "For fever above 38.5C",
+                },
+            ],
+        }
+        res = self.client.post("/api/clinical/prescriptions/", payload, format="json")
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        rx_id = res.data["id"]
+
+        rx = Prescription.objects.get(pk=rx_id)
+        self.assertTrue(rx.prescription_number.startswith("RX-"))
+        self.assertEqual(rx.status, Prescription.Status.DRAFT)
+        self.assertEqual(rx.items.count(), 2)
+
+    def test_prescription_lifecycle_issue_and_cancellation(self):
+        """Task 8.3: Prescription state machine transitions (DRAFT -> ISSUED -> CANCELLED)."""
+        self.client.force_authenticate(user=self.doctor_user)
+
+        # 1. Create draft prescription without items
+        rx = Prescription.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            encounter=self.encounter,
+        )
+
+        # 2. Attempt to issue without items should fail
+        res_issue_empty = self.client.post(f"/api/clinical/prescriptions/{rx.pk}/issue/")
+        self.assertEqual(res_issue_empty.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Add an item and issue
+        PrescriptionItem.objects.create(
+            prescription=rx, medication=self.med_amox,
+            dose="500mg", frequency="TID", duration="7 days", quantity=21,
+        )
+        res_issue = self.client.post(f"/api/clinical/prescriptions/{rx.pk}/issue/")
+        self.assertEqual(res_issue.status_code, status.HTTP_200_OK)
+
+        rx.refresh_from_db()
+        self.assertEqual(rx.status, Prescription.Status.ISSUED)
+        self.assertIsNotNone(rx.issued_at)
+        self.assertIsNotNone(rx.expires_at)
+
+        # 4. Cancel issued prescription with audit reason
+        cancel_payload = {"reason": "Patient diagnosed with penicillin allergy, switching regimen."}
+        res_cancel = self.client.post(f"/api/clinical/prescriptions/{rx.pk}/cancel/", cancel_payload)
+        self.assertEqual(res_cancel.status_code, status.HTTP_200_OK)
+
+        rx.refresh_from_db()
+        self.assertEqual(rx.status, Prescription.Status.CANCELLED)
+        self.assertEqual(rx.cancelled_by, self.doctor_user)
+        self.assertIn("penicillin allergy", rx.cancellation_reason)
+
+    def test_finalized_prescription_immutable_protections(self):
+        """Task 8.4: Protect finalized prescription records from unauthorized modification."""
+        rx = Prescription.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            encounter=self.encounter, status=Prescription.Status.ISSUED,
+            issued_at=timezone.now(),
+        )
+        item = PrescriptionItem.objects.create(
+            prescription=rx, medication=self.med_amox,
+            dose="500mg", frequency="TID", duration="7 days", quantity=21,
+        )
+
+        self.client.force_authenticate(user=self.doctor_user)
+
+        # Attempting to delete items from an ISSUED prescription is blocked
+        res_del = self.client.delete(f"/api/clinical/prescription-items/{item.pk}/")
+        self.assertEqual(res_del.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Direct model save modification check
+        rx.patient = self.patient_org2
+        with self.assertRaises(ValidationError):
+            rx.clean()
+
+    def test_rbac_strict_isolation_for_prescriptions(self):
+        """
+        Phase 20 & 27.4 Security Enforcement:
+        - Doctor: Can create and view prescriptions (YES)
+        - Pharmacist: Can view prescriptions (YES, for dispensing), CANNOT create prescriptions (NO)
+        - Nurse: Can view prescriptions (YES, for care administration), CANNOT create prescriptions (NO)
+        - Accountant: CANNOT access prescriptions (403 Forbidden)
+        - Receptionist: CANNOT access prescriptions (403 Forbidden)
+        """
+        rx = Prescription.objects.create(
+            patient=self.patient, doctor=self.doctor_profile,
+            encounter=self.encounter, status=Prescription.Status.ISSUED,
+            issued_at=timezone.now(),
+        )
+
+        # 1. Doctor has full view & create access
+        self.client.force_authenticate(user=self.doctor_user)
+        self.assertEqual(self.client.get("/api/clinical/prescriptions/").status_code, status.HTTP_200_OK)
+
+        # 2. Pharmacist can view eligible prescriptions (Task 11.1), but cannot create
+        self.client.force_authenticate(user=self.pharmacist_user)
+        self.assertEqual(self.client.get("/api/clinical/prescriptions/").status_code, status.HTTP_200_OK)
+        res_pharm_post = self.client.post("/api/clinical/prescriptions/", {"patient": str(self.patient.pk)})
+        self.assertEqual(res_pharm_post.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Nurse can view prescriptions, but cannot create
+        self.client.force_authenticate(user=self.nurse_user)
+        self.assertEqual(self.client.get("/api/clinical/prescriptions/").status_code, status.HTTP_200_OK)
+        res_nurse_post = self.client.post("/api/clinical/prescriptions/", {"patient": str(self.patient.pk)})
+        self.assertEqual(res_nurse_post.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 4. Accountant strictly denied access to prescriptions
+        self.client.force_authenticate(user=self.accountant_user)
+        self.assertEqual(self.client.get("/api/clinical/prescriptions/").status_code, status.HTTP_403_FORBIDDEN)
+
+        # 5. Receptionist strictly denied access to prescriptions
+        self.client.force_authenticate(user=self.receptionist_user)
+        self.assertEqual(self.client.get("/api/clinical/prescriptions/").status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_multi_tenant_isolation_on_prescriptions(self):
+        """Multi-tenant isolation: Doctor in Org 1 cannot view prescriptions in Org 2."""
+        rx_org2 = Prescription.objects.create(
+            patient=self.patient_org2, doctor=self.doctor_profile_org2,
+            encounter=self.encounter_org2, status=Prescription.Status.ISSUED,
+            issued_at=timezone.now(),
+        )
+
+        self.client.force_authenticate(user=self.doctor_user)
+
+        # Detail fetch returns 404
+        res_detail = self.client.get(f"/api/clinical/prescriptions/{rx_org2.pk}/")
+        self.assertEqual(res_detail.status_code, status.HTTP_404_NOT_FOUND)
+
+        # List fetch excludes foreign organization prescriptions
+        res_list = self.client.get("/api/clinical/prescriptions/")
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        ids = [item["id"] for item in res_list.data["results"]]
+        self.assertNotIn(str(rx_org2.pk), ids)
+
 
 

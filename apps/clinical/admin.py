@@ -10,6 +10,11 @@ from .models import (
     ClinicalNote,
     Diagnosis,
     VitalSign,
+    MedicationForm,
+    DosageUnit,
+    Medication,
+    Prescription,
+    PrescriptionItem,
 )
 
 
@@ -136,5 +141,51 @@ class VitalSignAdmin(admin.ModelAdmin):
     list_filter = ['measured_at']
     search_fields = ['patient__first_name', 'patient__last_name']
     readonly_fields = ['created_at', 'updated_at']
+
+
+class PrescriptionItemInline(admin.TabularInline):
+    model = PrescriptionItem
+    extra = 1
+    fields = ['medication', 'dose', 'frequency', 'duration', 'quantity', 'instructions', 'is_dispensed']
+
+
+@admin.register(MedicationForm)
+class MedicationFormAdmin(admin.ModelAdmin):
+    list_display = ['name', 'code', 'is_active', 'created_at']
+    list_filter = ['is_active']
+    search_fields = ['name', 'code']
+
+
+@admin.register(DosageUnit)
+class DosageUnitAdmin(admin.ModelAdmin):
+    list_display = ['name', 'symbol', 'is_active', 'created_at']
+    list_filter = ['is_active']
+    search_fields = ['name', 'symbol']
+
+
+@admin.register(Medication)
+class MedicationAdmin(admin.ModelAdmin):
+    list_display = ['name', 'generic_name', 'form', 'strength', 'route', 'is_controlled_substance', 'requires_prescription', 'is_active']
+    list_filter = ['form', 'route', 'is_controlled_substance', 'requires_prescription', 'is_active']
+    search_fields = ['name', 'generic_name', 'code', 'manufacturer']
+    readonly_fields = ['created_at', 'updated_at']
+
+
+@admin.register(Prescription)
+class PrescriptionAdmin(admin.ModelAdmin):
+    list_display = ['prescription_number', 'patient', 'doctor', 'encounter', 'status', 'issued_at', 'created_at']
+    list_filter = ['status', 'created_at', 'issued_at']
+    search_fields = ['prescription_number', 'patient__first_name', 'patient__last_name']
+    readonly_fields = ['prescription_number', 'issued_at', 'cancelled_at', 'cancelled_by', 'cancellation_reason', 'created_at', 'updated_at']
+    inlines = [PrescriptionItemInline]
+
+
+@admin.register(PrescriptionItem)
+class PrescriptionItemAdmin(admin.ModelAdmin):
+    list_display = ['prescription', 'medication', 'dose', 'frequency', 'duration', 'quantity', 'is_dispensed']
+    list_filter = ['is_dispensed', 'created_at']
+    search_fields = ['prescription__prescription_number', 'medication__name', 'medication__generic_name']
+    readonly_fields = ['created_at', 'updated_at']
+
 
 

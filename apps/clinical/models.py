@@ -886,3 +886,285 @@ class VitalSign(AuditableModelMixin, models.Model):
     def __str__(self):
         return f"Vitals for {self.patient.full_name} at {self.measured_at.strftime('%Y-%m-%d %H:%M')}"
 
+
+class MedicationForm(AuditableModelMixin, models.Model):
+    """
+    Dosage Form Catalog (Task 8.1).
+    Supports forms: Tablet, Syrup, Injection, Capsule, Drops, Cream, Spray, Solution, Powder, Suppository, etc.
+    """
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    name = models.CharField(max_length=100, unique=True, help_text="e.g. Tablet, Syrup, Injection, Capsule")
+    code = models.CharField(max_length=20, unique=True, help_text="e.g. TAB, SYR, INJ, CAP")
+    description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Medication Form'
+        verbose_name_plural = 'Medication Forms'
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+
+class DosageUnit(AuditableModelMixin, models.Model):
+    """
+    Standard Measurement Units for Medication Strengths and Doses (Task 8.1).
+    Supports units: mg, g, ml, mcg, IU, etc.
+    """
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    name = models.CharField(max_length=100, unique=True, help_text="e.g. Milligram, Milliliter")
+    symbol = models.CharField(max_length=20, unique=True, help_text="e.g. mg, ml, mcg, IU")
+    description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Dosage Unit'
+        verbose_name_plural = 'Dosage Units'
+        ordering = ['name']
+
+    def __str__(self):
+        return f"{self.name} ({self.symbol})"
+
+
+class Medication(AuditableModelMixin, models.Model):
+    """
+    Medication Master Catalog (Task 8.1).
+    Catalog of pharmaceuticals with dosage forms, strength, route, and clinical guidelines.
+    """
+    class Route(models.TextChoices):
+        ORAL = 'oral', 'Oral'
+        INTRAVENOUS = 'intravenous', 'Intravenous (IV)'
+        INTRAMUSCULAR = 'intramuscular', 'Intramuscular (IM)'
+        SUBCUTANEOUS = 'subcutaneous', 'Subcutaneous (SC)'
+        TOPICAL = 'topical', 'Topical'
+        INHALATION = 'inhalation', 'Inhalation'
+        OPHTHALMIC = 'ophthalmic', 'Ophthalmic'
+        OTIC = 'otic', 'Otic'
+        RECTAL = 'rectal', 'Rectal'
+        SUBLINGUAL = 'sublingual', 'Sublingual'
+        TRANSDERMAL = 'transdermal', 'Transdermal'
+
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    name = models.CharField(max_length=255, db_index=True, help_text="Brand or commercial name, e.g. Amoxil")
+    generic_name = models.CharField(max_length=255, db_index=True, help_text="INN / Generic name, e.g. Amoxicillin")
+    code = models.CharField(
+        max_length=50,
+        blank=True,
+        db_index=True,
+        help_text="Standardized ATC / RxNorm / National drug code",
+    )
+    form = models.ForeignKey(MedicationForm, on_delete=models.PROTECT, related_name='medications')
+    strength = models.CharField(max_length=100, help_text="e.g. 500mg, 250mg/5ml")
+    dosage_unit = models.ForeignKey(
+        DosageUnit,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='medications',
+    )
+    route = models.CharField(max_length=30, choices=Route.choices, default=Route.ORAL)
+    manufacturer = models.CharField(max_length=255, blank=True)
+    is_controlled_substance = models.BooleanField(
+        default=False,
+        help_text="True if drug requires strict narcotics/controlled substance oversight",
+    )
+    requires_prescription = models.BooleanField(
+        default=True,
+        help_text="False for Over-the-Counter (OTC) items",
+    )
+    side_effects = models.TextField(blank=True)
+    contraindications = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Medication'
+        verbose_name_plural = 'Medications'
+        ordering = ['name', 'strength']
+        indexes = [
+            models.Index(fields=['name']),
+            models.Index(fields=['generic_name']),
+            models.Index(fields=['code']),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.generic_name}) {self.strength} [{self.form.name}]"
+
+
+class Prescription(AuditableModelMixin, models.Model):
+    """
+    Medical Prescription (Task 8.2).
+    Represents an order created by a Doctor for a Patient during an Encounter.
+    Implements a strict lifecycle (Task 8.3) and immutable audit protections (Task 8.4).
+    """
+    class Status(models.TextChoices):
+        DRAFT = 'draft', 'Draft'
+        ISSUED = 'issued', 'Issued'
+        DISPENSING = 'dispensing', 'Dispensing'
+        DISPENSED = 'dispensed', 'Dispensed'
+        CANCELLED = 'cancelled', 'Cancelled'
+        EXPIRED = 'expired', 'Expired'
+
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    prescription_number = models.CharField(
+        max_length=50,
+        unique=True,
+        editable=False,
+        db_index=True,
+        help_text="Prescription unique identifier, e.g. RX-20261118-0001",
+    )
+    patient = models.ForeignKey(Patient, on_delete=models.CASCADE, related_name='prescriptions')
+    doctor = models.ForeignKey(
+        DoctorProfile,
+        on_delete=models.CASCADE,
+        related_name='prescriptions',
+        help_text="Prescribing physician",
+    )
+    encounter = models.ForeignKey(
+        Encounter,
+        on_delete=models.CASCADE,
+        related_name='prescriptions',
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    issued_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='cancelled_prescriptions',
+    )
+    cancellation_reason = models.TextField(blank=True)
+    notes = models.TextField(blank=True, help_text="Clinical instructions or dispenser notes")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Prescription'
+        verbose_name_plural = 'Prescriptions'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['patient', 'status']),
+            models.Index(fields=['doctor', 'status']),
+            models.Index(fields=['encounter', 'status']),
+            models.Index(fields=['status']),
+            models.Index(fields=['prescription_number']),
+        ]
+
+    def clean(self):
+        if self.encounter_id and self.patient_id and self.encounter.patient_id != self.patient_id:
+            raise ValidationError({'encounter': "Encounter does not belong to the selected patient."})
+
+        # Task 8.4: Protect finalized prescription records from unauthorized modification.
+        if self.pk:
+            orig = Prescription.objects.get(pk=self.pk)
+            # If original was finalized (not draft), core fields cannot be altered
+            if orig.status != self.Status.DRAFT:
+                if orig.patient_id != self.patient_id:
+                    raise ValidationError({'patient': "Cannot modify patient on a finalized prescription."})
+                if orig.doctor_id != self.doctor_id:
+                    raise ValidationError({'doctor': "Cannot modify doctor on a finalized prescription."})
+                if orig.encounter_id != self.encounter_id:
+                    raise ValidationError({'encounter': "Cannot modify encounter on a finalized prescription."})
+                # Valid status transition check
+                valid_transitions = {
+                    self.Status.ISSUED: [self.Status.DISPENSING, self.Status.DISPENSED, self.Status.CANCELLED, self.Status.EXPIRED],
+                    self.Status.DISPENSING: [self.Status.DISPENSED, self.Status.CANCELLED],
+                    self.Status.DISPENSED: [],
+                    self.Status.CANCELLED: [],
+                    self.Status.EXPIRED: [],
+                }
+                if self.status != orig.status and self.status not in valid_transitions.get(orig.status, []):
+                    raise ValidationError({
+                        'status': f"Cannot transition prescription from '{orig.get_status_display()}' to '{self.get_status_display()}'.",
+                    })
+
+    def save(self, *args, **kwargs):
+        if not self.prescription_number:
+            self.prescription_number = self.generate_prescription_number()
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def generate_prescription_number(cls):
+        date_str = timezone.now().strftime('%Y%m%d')
+        suffix = uuid.uuid4().hex[:6].upper()
+        num = f"RX-{date_str}-{suffix}"
+        while cls.objects.filter(prescription_number=num).exists():
+            suffix = uuid.uuid4().hex[:6].upper()
+            num = f"RX-{date_str}-{suffix}"
+        return num
+
+    def issue(self, user=None):
+        """Transitions prescription from DRAFT to ISSUED."""
+        if self.status != self.Status.DRAFT:
+            raise ValidationError("Only draft prescriptions can be issued.")
+        if not self.items.exists():
+            raise ValidationError("Cannot issue a prescription with no prescribed medication items.")
+        self.status = self.Status.ISSUED
+        self.issued_at = timezone.now()
+        if not self.expires_at:
+            self.expires_at = timezone.now() + timezone.timedelta(days=30)
+        self.save()
+
+    def cancel(self, user, reason):
+        """Cancels prescription."""
+        if self.status == self.Status.DISPENSED:
+            raise ValidationError("Cannot cancel a prescription that has already been dispensed.")
+        if self.status in [self.Status.CANCELLED, self.Status.EXPIRED]:
+            raise ValidationError(f"Prescription is already {self.get_status_display().lower()}.")
+        self.status = self.Status.CANCELLED
+        self.cancelled_at = timezone.now()
+        self.cancelled_by = user
+        self.cancellation_reason = reason
+        self.save()
+
+    def __str__(self):
+        return f"{self.prescription_number} - {self.patient.full_name} ({self.get_status_display()})"
+
+
+class PrescriptionItem(AuditableModelMixin, models.Model):
+    """
+    Individual Prescribed Medication Item (Task 8.2).
+    Specifies medication, dose, frequency, duration, quantity, and instructions.
+    """
+    id = models.UUIDField(default=uuid.uuid4, primary_key=True, editable=False)
+    prescription = models.ForeignKey(Prescription, on_delete=models.CASCADE, related_name='items')
+    medication = models.ForeignKey(Medication, on_delete=models.PROTECT, related_name='prescription_items')
+    dose = models.CharField(max_length=100, help_text="e.g. 500mg, 1 tablet, 10ml")
+    frequency = models.CharField(max_length=100, help_text="e.g. TID (3 times a day), BID, Once daily, PRN")
+    duration = models.CharField(max_length=100, help_text="e.g. 7 days, 14 days, 1 month")
+    quantity = models.PositiveIntegerField(help_text="Total number of units to dispense, e.g. 21")
+    instructions = models.TextField(blank=True, help_text="Administration instructions for patient e.g. Take with meals")
+    is_dispensed = models.BooleanField(default=False)
+    dispensed_quantity = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Prescription Item'
+        verbose_name_plural = 'Prescription Items'
+        ordering = ['created_at']
+
+    def clean(self):
+        # Task 8.4: Protect finalized prescription records from unauthorized modification.
+        if self.prescription_id:
+            if self.prescription.status != Prescription.Status.DRAFT:
+                raise ValidationError("Cannot add or modify items on a finalized prescription.")
+
+    def __str__(self):
+        return f"{self.medication.name} ({self.dose}, {self.frequency} x {self.duration}) for {self.prescription.prescription_number}"
+
+

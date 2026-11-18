@@ -1,3 +1,4 @@
+from django.db import transaction
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
 from apps.organizations.models import Ward, Room, Bed
@@ -12,6 +13,11 @@ from .models import (
     ClinicalNote,
     Diagnosis,
     VitalSign,
+    MedicationForm,
+    DosageUnit,
+    Medication,
+    Prescription,
+    PrescriptionItem,
 )
 
 
@@ -578,5 +584,149 @@ class EncounterCreateUpdateSerializer(serializers.ModelSerializer):
                 'end_time': "Encounter end time cannot be earlier than start time."
             })
         return attrs
+
+
+class MedicationFormSerializer(serializers.ModelSerializer):
+    """
+    Serializer for Dosage Form catalog (Task 8.1).
+    """
+    class Meta:
+        model = MedicationForm
+        fields = ['id', 'name', 'code', 'description', 'is_active', 'created_at']
+        read_only_fields = ['id', 'created_at']
+
+
+class DosageUnitSerializer(serializers.ModelSerializer):
+    """
+    Serializer for Dosage Unit measurements (Task 8.1).
+    """
+    class Meta:
+        model = DosageUnit
+        fields = ['id', 'name', 'symbol', 'description', 'is_active', 'created_at']
+        read_only_fields = ['id', 'created_at']
+
+
+class MedicationSerializer(serializers.ModelSerializer):
+    """
+    Serializer for Master Medication Catalog (Task 8.1).
+    """
+    form_name = serializers.CharField(source='form.name', read_only=True)
+    form_code = serializers.CharField(source='form.code', read_only=True)
+    dosage_unit_symbol = serializers.CharField(source='dosage_unit.symbol', read_only=True)
+    route_display = serializers.CharField(source='get_route_display', read_only=True)
+
+    class Meta:
+        model = Medication
+        fields = [
+            'id', 'name', 'generic_name', 'code',
+            'form', 'form_name', 'form_code',
+            'strength', 'dosage_unit', 'dosage_unit_symbol',
+            'route', 'route_display',
+            'manufacturer', 'is_controlled_substance',
+            'requires_prescription', 'side_effects',
+            'contraindications', 'is_active',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+
+class PrescriptionItemSerializer(serializers.ModelSerializer):
+    """
+    Serializer for prescribed medication item (Task 8.2).
+    """
+    medication_name = serializers.CharField(source='medication.name', read_only=True)
+    medication_generic_name = serializers.CharField(source='medication.generic_name', read_only=True)
+    medication_form = serializers.CharField(source='medication.form.name', read_only=True)
+    medication_strength = serializers.CharField(source='medication.strength', read_only=True)
+
+    class Meta:
+        model = PrescriptionItem
+        fields = [
+            'id', 'prescription', 'medication', 'medication_name',
+            'medication_generic_name', 'medication_form', 'medication_strength',
+            'dose', 'frequency', 'duration', 'quantity', 'instructions',
+            'is_dispensed', 'dispensed_quantity',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'is_dispensed', 'dispensed_quantity', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        prescription = attrs.get('prescription') or getattr(self.instance, 'prescription', None)
+        if prescription and prescription.status != Prescription.Status.DRAFT:
+            raise serializers.ValidationError("Cannot add or modify items on a finalized prescription.")
+        return attrs
+
+
+class PrescriptionItemInlineCreateSerializer(serializers.ModelSerializer):
+    """
+    Inline item serializer for composite prescription creation.
+    """
+    class Meta:
+        model = PrescriptionItem
+        fields = ['medication', 'dose', 'frequency', 'duration', 'quantity', 'instructions']
+
+
+class PrescriptionSerializer(serializers.ModelSerializer):
+    """
+    Detailed Prescription representation including prescribed items (Task 8.2).
+    """
+    patient_name = serializers.CharField(source='patient.full_name', read_only=True)
+    patient_mrn = serializers.CharField(source='patient.medical_record_number', read_only=True)
+    doctor_name = serializers.CharField(source='doctor.staff_profile.user.get_full_name', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    cancelled_by_name = serializers.CharField(source='cancelled_by.get_full_name', read_only=True)
+    items = PrescriptionItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Prescription
+        fields = [
+            'id', 'prescription_number', 'patient', 'patient_name', 'patient_mrn',
+            'doctor', 'doctor_name', 'encounter',
+            'status', 'status_display',
+            'issued_at', 'expires_at',
+            'cancelled_at', 'cancelled_by', 'cancelled_by_name', 'cancellation_reason',
+            'notes', 'items',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'prescription_number', 'status', 'issued_at',
+            'expires_at', 'cancelled_at', 'cancelled_by', 'cancellation_reason',
+            'created_at', 'updated_at',
+        ]
+
+
+class PrescriptionCreateSerializer(serializers.ModelSerializer):
+    """
+    Serializer for creating a prescription and its medication items atomically (Task 8.2).
+    """
+    items = PrescriptionItemInlineCreateSerializer(many=True, required=False)
+
+    class Meta:
+        model = Prescription
+        fields = ['id', 'patient', 'doctor', 'encounter', 'notes', 'items']
+        read_only_fields = ['id']
+
+    def validate(self, attrs):
+        encounter = attrs.get('encounter')
+        patient = attrs.get('patient')
+        if encounter and patient and encounter.patient_id != patient.id:
+            raise serializers.ValidationError({'encounter': "Encounter does not belong to the selected patient."})
+        return attrs
+
+    def create(self, validated_data):
+        items_data = validated_data.pop('items', [])
+        with transaction.atomic():
+            prescription = Prescription.objects.create(**validated_data)
+            for item in items_data:
+                PrescriptionItem.objects.create(prescription=prescription, **item)
+        return prescription
+
+
+class PrescriptionCancelSerializer(serializers.Serializer):
+    """
+    Cancellation input serializer for prescription lifecycle management (Task 8.3).
+    """
+    reason = serializers.CharField(required=True, min_length=3, help_text="Reason for prescription cancellation")
+
 
 
