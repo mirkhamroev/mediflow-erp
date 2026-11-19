@@ -7,9 +7,18 @@ from django.core.exceptions import ValidationError
 
 from apps.accounts.models import User
 from apps.organizations.models import Hospital
-from apps.clinical.models import Patient, Encounter, Admission, Medication
+from apps.clinical.models import (
+    Patient,
+    Encounter,
+    Admission,
+    Medication,
+    Prescription,
+    PrescriptionItem,
+)
+from apps.inventory.models import StockMovement
 from .models import (
     Service,
+    ServiceCategory,
     ServicePrice,
     MedicationPrice,
     PatientFolio,
@@ -427,3 +436,371 @@ class BillingService:
             invoice.save(update_fields=['paid_amount', 'status', 'updated_at'])
 
             return invoice
+
+
+class ClinicalBillingTriggerService:
+    """
+    Automated Clinical-to-Finance Billing Engine (Phase 13).
+    Translates clinical encounters, inpatient room stays, and pharmacy dispensing events
+    into itemized billing charges with strict database-enforced idempotency rules
+    to guarantee zero duplicate charges on retried or concurrent operations.
+    """
+
+    @staticmethod
+    def get_or_create_draft_invoice(
+        folio: PatientFolio,
+        hospital: Hospital,
+        created_by: User = None,
+    ) -> Invoice:
+        """
+        Locate an active DRAFT invoice under the patient folio, or generate a new draft.
+
+        Args:
+            folio: The active PatientFolio.
+            hospital: Healthcare facility providing care.
+            created_by: Authenticated staff member or automated system user.
+
+        Returns:
+            A DRAFT Invoice instance ready to receive itemized line charges.
+        """
+        # In-line comment: First search for an existing editable draft invoice under this folio
+        draft_invoice = folio.invoices.filter(status=Invoice.Status.DRAFT).first()
+        if draft_invoice:
+            return draft_invoice
+
+        # In-line comment: If none exists, create a new draft invoice within transaction boundary
+        with transaction.atomic():
+            today = date.today()
+            return Invoice.objects.create(
+                folio=folio,
+                patient=folio.patient,
+                hospital=hospital,
+                status=Invoice.Status.DRAFT,
+                issue_date=today,
+                due_date=today + timedelta(days=30),
+                created_by=created_by,
+                notes=f"Clinical care billing account for {folio.folio_number}",
+            )
+
+    @staticmethod
+    def charge_consultation(
+        encounter: Encounter,
+        service: Service = None,
+        unit_price: Decimal = None,
+        performed_by: User = None,
+        idempotency_key: str = None,
+        notes: str = '',
+    ) -> tuple[InvoiceItem, bool]:
+        """
+        Automatically accrue a professional consultation charge for a completed or active encounter (Task 13).
+        Guarantees that retryable operations do not create duplicate fees.
+
+        Args:
+            encounter: The Clinical Encounter triggering the charge.
+            service: Optional chargemaster Service override.
+            unit_price: Optional manual rate override.
+            performed_by: User executing or approving the trigger.
+            idempotency_key: Optional custom idempotency token.
+            notes: Operational annotations.
+
+        Returns:
+            Tuple of (InvoiceItem, created: bool).
+        """
+        # In-line comment: Construct deterministic idempotency key if omitted by caller
+        key = idempotency_key or f"consultation:{encounter.id}"
+
+        # In-line comment: Wrap query and charge insertion in database transaction
+        with transaction.atomic():
+            # In-line comment: Check if charge has already been registered using the unique idempotency key
+            existing = InvoiceItem.objects.filter(idempotency_key=key).first()
+            if existing:
+                return existing, False
+
+            # In-line comment: Resolve chargemaster service matching encounter type if not explicitly supplied
+            if not service:
+                service = Service.objects.filter(
+                    service_type=Service.ServiceType.CONSULTATION,
+                    is_active=True,
+                ).first()
+
+            # In-line comment: Snapshot consultation price from chargemaster tariff schedule
+            if unit_price is None:
+                if service:
+                    unit_price = BillingService.get_service_price(
+                        service=service,
+                        hospital=encounter.hospital,
+                        on_date=encounter.start_time.date(),
+                    )
+                else:
+                    unit_price = Decimal('50.00')  # Default baseline consultation fee fallback
+
+            # In-line comment: Retrieve or initialize the patient's billing folio for this encounter
+            folio = BillingService.get_or_create_patient_folio(
+                patient=encounter.patient,
+                encounter=encounter,
+                notes=f"Folio for {encounter.get_encounter_type_display()}",
+            )
+
+            # In-line comment: Obtain active draft invoice on the folio
+            invoice = ClinicalBillingTriggerService.get_or_create_draft_invoice(
+                folio=folio,
+                hospital=encounter.hospital,
+                created_by=performed_by,
+            )
+
+            desc = service.name if service else f"{encounter.get_encounter_type_display()} Fee"
+
+            # In-line comment: Persist itemized line charge with unique idempotency token
+            item = InvoiceItem.objects.create(
+                invoice=invoice,
+                item_type=InvoiceItem.ItemType.SERVICE,
+                service=service,
+                encounter=encounter,
+                description=desc,
+                quantity=Decimal('1.00'),
+                unit_price=unit_price,
+                idempotency_key=key,
+                notes=notes or f"Automated billing trigger for encounter {encounter.id.hex[:8]}",
+            )
+
+            return item, True
+
+    @staticmethod
+    def charge_dispensed_medication(
+        prescription_item: PrescriptionItem,
+        quantity: Decimal = None,
+        unit_price: Decimal = None,
+        stock_movement: StockMovement = None,
+        performed_by: User = None,
+        idempotency_key: str = None,
+        notes: str = '',
+    ) -> tuple[InvoiceItem, bool]:
+        """
+        Automatically accrue a medication charge when a prescription item is dispensed by pharmacy (Task 13).
+        Guarantees that repeat dispensing calls or webhook retries do not produce duplicate charges.
+
+        Args:
+            prescription_item: The prescribed item being dispensed.
+            quantity: Quantity dispensed (defaults to prescribed quantity).
+            unit_price: Unit billing price (defaults to batch selling price or tariff schedule).
+            stock_movement: Optional inventory StockMovement ledger link.
+            performed_by: Pharmacist or clinical user.
+            idempotency_key: Optional custom idempotency key.
+            notes: Clinical annotations.
+
+        Returns:
+            Tuple of (InvoiceItem, created: bool).
+        """
+        # In-line comment: Determine deterministic idempotency token
+        if idempotency_key:
+            key = idempotency_key
+        elif stock_movement:
+            key = f"dispense:{prescription_item.id}:{stock_movement.id}"
+        else:
+            key = f"dispense:{prescription_item.id}"
+
+        with transaction.atomic():
+            # In-line comment: Check for previous registration under this key to ensure idempotent execution
+            existing = InvoiceItem.objects.filter(idempotency_key=key).first()
+            if existing:
+                return existing, False
+
+            # In-line comment: Resolve quantity
+            if quantity is None:
+                quantity = Decimal(str(prescription_item.dispensed_quantity or prescription_item.quantity or 1))
+
+            prescription = prescription_item.prescription
+            patient = prescription.patient
+
+            # In-line comment: Resolve hospital context from encounter or primary patient affiliation
+            hospital = prescription.encounter.hospital if prescription.encounter else patient.primary_hospital
+            if not hospital:
+                from apps.organizations.models import Hospital
+                hospital = Hospital.objects.filter(organization=patient.organization).first()
+
+            # In-line comment: Snapshot unit price from stock movement or medication tariff schedule
+            if unit_price is None:
+                if stock_movement and stock_movement.unit_price > Decimal('0.00'):
+                    unit_price = stock_movement.unit_price
+                else:
+                    unit_price = BillingService.get_medication_price(
+                        medication=prescription_item.medication,
+                        hospital=hospital,
+                    )
+
+            # In-line comment: Retrieve or create billing folio for the care episode
+            folio = BillingService.get_or_create_patient_folio(
+                patient=patient,
+                encounter=prescription.encounter,
+            )
+
+            invoice = ClinicalBillingTriggerService.get_or_create_draft_invoice(
+                folio=folio,
+                hospital=hospital,
+                created_by=performed_by,
+            )
+
+            med_name = prescription_item.medication.name
+            desc = f"Medication: {med_name} (Qty: {quantity})"
+
+            # In-line comment: Insert itemized charge into invoice ledger
+            item = InvoiceItem.objects.create(
+                invoice=invoice,
+                item_type=InvoiceItem.ItemType.MEDICATION,
+                medication=prescription_item.medication,
+                prescription_item=prescription_item,
+                stock_movement=stock_movement,
+                description=desc,
+                quantity=quantity,
+                unit_price=unit_price,
+                idempotency_key=key,
+                notes=notes or f"Automated dispensing charge for RX item {prescription_item.id.hex[:8]}",
+            )
+
+            return item, True
+
+    @staticmethod
+    def charge_bed_accommodation(
+        admission: Admission,
+        days: Decimal = None,
+        daily_rate: Decimal = None,
+        service: Service = None,
+        performed_by: User = None,
+        idempotency_key: str = None,
+        notes: str = '',
+    ) -> tuple[InvoiceItem, bool]:
+        """
+        Accrue room and bed accommodation charges for an inpatient hospital stay (Task 13).
+
+        Args:
+            admission: The inpatient Admission instance.
+            days: Number of accommodation days/nights (defaults to admission.total_stay_days).
+            daily_rate: Room daily rate override (defaults to room.daily_rate).
+            service: Optional chargemaster Service override.
+            performed_by: Billing officer or admitting nurse.
+            idempotency_key: Optional custom idempotency key.
+            notes: Itemized annotations.
+
+        Returns:
+            Tuple of (InvoiceItem, created: bool).
+        """
+        # In-line comment: Default idempotency key to admission and current calendar date
+        key = idempotency_key or f"bed_charge:{admission.id}:{date.today().strftime('%Y%m%d')}"
+
+        with transaction.atomic():
+            existing = InvoiceItem.objects.filter(idempotency_key=key).first()
+            if existing:
+                return existing, False
+
+            # In-line comment: Calculate length of stay days
+            if days is None:
+                days = Decimal(str(admission.total_stay_days))
+
+            # In-line comment: Resolve daily room rate
+            if daily_rate is None:
+                if admission.room and admission.room.daily_rate:
+                    daily_rate = admission.room.daily_rate
+                else:
+                    daily_rate = Decimal('100.00')  # Default baseline bed rate fallback
+
+            # In-line comment: Connect to admission billing folio
+            folio = BillingService.get_or_create_patient_folio(
+                patient=admission.patient,
+                admission=admission,
+                notes=f"Inpatient Billing Folio for {admission.admission_number}",
+            )
+
+            invoice = ClinicalBillingTriggerService.get_or_create_draft_invoice(
+                folio=folio,
+                hospital=admission.hospital,
+                created_by=performed_by,
+            )
+
+            room_label = f"Room {admission.room.room_number}" if admission.room else "Ward Bed"
+            bed_label = f"Bed {admission.bed.bed_number}" if admission.bed else ""
+            desc = f"Inpatient Accommodation: {room_label} {bed_label} ({days} days)".strip()
+
+            item = InvoiceItem.objects.create(
+                invoice=invoice,
+                item_type=InvoiceItem.ItemType.BED,
+                service=service,
+                admission=admission,
+                description=desc,
+                quantity=days,
+                unit_price=daily_rate,
+                idempotency_key=key,
+                notes=notes or f"Inpatient room charge for admission {admission.admission_number}",
+            )
+
+            return item, True
+
+    @staticmethod
+    def charge_clinical_procedure(
+        patient: Patient,
+        service: Service,
+        encounter: Encounter = None,
+        admission: Admission = None,
+        hospital: Hospital = None,
+        quantity: Decimal = Decimal('1.00'),
+        unit_price: Decimal = None,
+        performed_by: User = None,
+        idempotency_key: str = None,
+        notes: str = '',
+    ) -> tuple[InvoiceItem, bool]:
+        """
+        Accrue diagnostic, imaging (MRI, X-Ray), lab test, or surgical procedure charges (Task 13).
+
+        Args:
+            patient: The Patient receiving the procedure.
+            service: Billable chargemaster Service.
+            encounter: Optional outpatient encounter link.
+            admission: Optional inpatient admission link.
+            hospital: Optional Hospital override.
+            quantity: Units performed.
+            unit_price: Rate override (auto-resolved from catalog if None).
+            performed_by: Medical staff member.
+            idempotency_key: Deterministic idempotency token.
+            notes: Clinical procedure notes.
+
+        Returns:
+            Tuple of (InvoiceItem, created: bool).
+        """
+        hosp = hospital or (encounter.hospital if encounter else (admission.hospital if admission else patient.primary_hospital))
+
+        # In-line comment: Generate deterministic procedure idempotency key
+        key = idempotency_key or f"procedure:{patient.id}:{service.id}:{date.today().strftime('%Y%m%d')}"
+
+        with transaction.atomic():
+            existing = InvoiceItem.objects.filter(idempotency_key=key).first()
+            if existing:
+                return existing, False
+
+            if unit_price is None:
+                unit_price = BillingService.get_service_price(service=service, hospital=hosp)
+
+            folio = BillingService.get_or_create_patient_folio(
+                patient=patient,
+                encounter=encounter,
+                admission=admission,
+            )
+
+            invoice = ClinicalBillingTriggerService.get_or_create_draft_invoice(
+                folio=folio,
+                hospital=hosp,
+                created_by=performed_by,
+            )
+
+            item = InvoiceItem.objects.create(
+                invoice=invoice,
+                item_type=InvoiceItem.ItemType.SERVICE,
+                service=service,
+                encounter=encounter,
+                admission=admission,
+                description=service.name,
+                quantity=quantity,
+                unit_price=unit_price,
+                idempotency_key=key,
+                notes=notes or f"Clinical procedure charge: {service.name}",
+            )
+
+            return item, True

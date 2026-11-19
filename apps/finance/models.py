@@ -512,6 +512,48 @@ class InvoiceItem(AuditableModelMixin, models.Model):
         help_text="Optional link to clinical medication",
     )
 
+    # Clinical and inventory provenance links (Phase 13)
+    encounter = models.ForeignKey(
+        'clinical.Encounter',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='invoice_items',
+        help_text="Clinical encounter generating this charge",
+    )
+    prescription_item = models.ForeignKey(
+        'clinical.PrescriptionItem',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='invoice_items',
+        help_text="Prescription item generating this medication charge",
+    )
+    admission = models.ForeignKey(
+        'clinical.Admission',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='invoice_items',
+        help_text="Inpatient admission generating this accommodation/procedure charge",
+    )
+    stock_movement = models.ForeignKey(
+        'inventory.StockMovement',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='invoice_items',
+        help_text="Inventory movement link for dispensed stock",
+    )
+    idempotency_key = models.CharField(
+        max_length=150,
+        unique=True,
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Deterministic idempotency token preventing duplicate charges on retryable operations",
+    )
+
     description = models.CharField(max_length=255, help_text="Line item billing title or description")
     quantity = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('1.00'), help_text="Number of units charged")
     unit_price = models.DecimalField(

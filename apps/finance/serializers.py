@@ -2,8 +2,15 @@ from decimal import Decimal
 from datetime import date
 from rest_framework import serializers
 
-from apps.clinical.models import Medication
+from apps.clinical.models import (
+    Patient,
+    Medication,
+    Encounter,
+    Admission,
+    PrescriptionItem,
+)
 from apps.organizations.models import Hospital
+from apps.inventory.models import StockMovement
 from .models import (
     ServiceCategory,
     Service,
@@ -13,7 +20,7 @@ from .models import (
     Invoice,
     InvoiceItem,
 )
-from .services import BillingService
+from .services import BillingService, ClinicalBillingTriggerService
 
 
 class ServiceCategorySerializer(serializers.ModelSerializer):
@@ -175,6 +182,11 @@ class InvoiceItemSerializer(serializers.ModelSerializer):
             'service_name',
             'medication',
             'medication_name',
+            'encounter',
+            'prescription_item',
+            'admission',
+            'stock_movement',
+            'idempotency_key',
             'description',
             'quantity',
             'unit_price',
@@ -380,3 +392,122 @@ class RecordPaymentSerializer(serializers.Serializer):
     """
     amount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal('0.01'))
     notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+# --------------------- Phase 13 Clinical Billing Trigger Serializers ---------------------
+
+
+class ChargeConsultationActionSerializer(serializers.Serializer):
+    """
+    Action serializer for triggering automatic consultation billing (Task 13).
+    """
+    encounter = serializers.PrimaryKeyRelatedField(queryset=Encounter.objects.all())
+    service = serializers.PrimaryKeyRelatedField(queryset=Service.objects.all(), required=False, allow_null=True)
+    unit_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    idempotency_key = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def create(self, validated_data):
+        """
+        Invoke ClinicalBillingTriggerService.charge_consultation.
+        """
+        user = self.context.get('request').user if 'request' in self.context else None
+        item, created = ClinicalBillingTriggerService.charge_consultation(
+            encounter=validated_data['encounter'],
+            service=validated_data.get('service'),
+            unit_price=validated_data.get('unit_price'),
+            performed_by=user,
+            idempotency_key=validated_data.get('idempotency_key') or None,
+            notes=validated_data.get('notes', ''),
+        )
+        return {'item': item, 'created': created}
+
+
+class ChargeDispensingActionSerializer(serializers.Serializer):
+    """
+    Action serializer for triggering automatic medication dispensing billing (Task 13).
+    """
+    prescription_item = serializers.PrimaryKeyRelatedField(queryset=PrescriptionItem.objects.all())
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
+    unit_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    stock_movement = serializers.PrimaryKeyRelatedField(queryset=StockMovement.objects.all(), required=False, allow_null=True)
+    idempotency_key = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def create(self, validated_data):
+        """
+        Invoke ClinicalBillingTriggerService.charge_dispensed_medication.
+        """
+        user = self.context.get('request').user if 'request' in self.context else None
+        item, created = ClinicalBillingTriggerService.charge_dispensed_medication(
+            prescription_item=validated_data['prescription_item'],
+            quantity=validated_data.get('quantity'),
+            unit_price=validated_data.get('unit_price'),
+            stock_movement=validated_data.get('stock_movement'),
+            performed_by=user,
+            idempotency_key=validated_data.get('idempotency_key') or None,
+            notes=validated_data.get('notes', ''),
+        )
+        return {'item': item, 'created': created}
+
+
+class ChargeBedStayActionSerializer(serializers.Serializer):
+    """
+    Action serializer for triggering inpatient room and bed accommodation billing (Task 13).
+    """
+    admission = serializers.PrimaryKeyRelatedField(queryset=Admission.objects.all())
+    days = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
+    daily_rate = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    service = serializers.PrimaryKeyRelatedField(queryset=Service.objects.all(), required=False, allow_null=True)
+    idempotency_key = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def create(self, validated_data):
+        """
+        Invoke ClinicalBillingTriggerService.charge_bed_accommodation.
+        """
+        user = self.context.get('request').user if 'request' in self.context else None
+        item, created = ClinicalBillingTriggerService.charge_bed_accommodation(
+            admission=validated_data['admission'],
+            days=validated_data.get('days'),
+            daily_rate=validated_data.get('daily_rate'),
+            service=validated_data.get('service'),
+            performed_by=user,
+            idempotency_key=validated_data.get('idempotency_key') or None,
+            notes=validated_data.get('notes', ''),
+        )
+        return {'item': item, 'created': created}
+
+
+class ChargeProcedureActionSerializer(serializers.Serializer):
+    """
+    Action serializer for triggering diagnostic, lab test, or procedure billing (Task 13).
+    """
+    patient = serializers.PrimaryKeyRelatedField(queryset=Patient.objects.all())
+    service = serializers.PrimaryKeyRelatedField(queryset=Service.objects.all())
+    encounter = serializers.PrimaryKeyRelatedField(queryset=Encounter.objects.all(), required=False, allow_null=True)
+    admission = serializers.PrimaryKeyRelatedField(queryset=Admission.objects.all(), required=False, allow_null=True)
+    hospital = serializers.PrimaryKeyRelatedField(queryset=Hospital.objects.all(), required=False, allow_null=True)
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=2, default=Decimal('1.00'))
+    unit_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    idempotency_key = serializers.CharField(max_length=150, required=False, allow_blank=True, default='')
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def create(self, validated_data):
+        """
+        Invoke ClinicalBillingTriggerService.charge_clinical_procedure.
+        """
+        user = self.context.get('request').user if 'request' in self.context else None
+        item, created = ClinicalBillingTriggerService.charge_clinical_procedure(
+            patient=validated_data['patient'],
+            service=validated_data['service'],
+            encounter=validated_data.get('encounter'),
+            admission=validated_data.get('admission'),
+            hospital=validated_data.get('hospital'),
+            quantity=validated_data.get('quantity', Decimal('1.00')),
+            unit_price=validated_data.get('unit_price'),
+            performed_by=user,
+            idempotency_key=validated_data.get('idempotency_key') or None,
+            notes=validated_data.get('notes', ''),
+        )
+        return {'item': item, 'created': created}

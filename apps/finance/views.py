@@ -36,8 +36,12 @@ from .serializers import (
     InvoiceCreateSerializer,
     InvoiceCancelSerializer,
     RecordPaymentSerializer,
+    ChargeConsultationActionSerializer,
+    ChargeDispensingActionSerializer,
+    ChargeBedStayActionSerializer,
+    ChargeProcedureActionSerializer,
 )
-from .services import BillingService
+from .services import BillingService, ClinicalBillingTriggerService
 
 
 class BaseFinanceViewSet(AuditRetrieveMixin, viewsets.ModelViewSet):
@@ -291,3 +295,100 @@ class InvoiceItemViewSet(BaseFinanceViewSet):
     search_fields = ['description', 'notes']
     ordering_fields = ['created_at', 'total_price']
     ordering = ['created_at']
+
+
+class BillingTriggerViewSet(viewsets.ViewSet):
+    """
+    API ViewSet for clinical billing triggers and idempotent charge capture (Phase 13).
+    Exposes endpoints for automatic accrual of consultation fees, pharmacy dispensing charges,
+    inpatient room nights, and diagnostic/procedure fees.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @action(detail=False, methods=['post'], url_path='charge-consultation')
+    def charge_consultation(self, request):
+        """
+        Trigger automated billing for a completed or ongoing clinical encounter (Task 13).
+        Guarantees zero duplicate charges on retried requests.
+        """
+        serializer = ChargeConsultationActionSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            # In-line comment: Delegate consultation charge creation to domain trigger service
+            result = serializer.save()
+            item = result['item']
+            created = result['created']
+
+            response_data = InvoiceItemSerializer(item).data
+            response_data['is_newly_created'] = created
+
+            status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+            return Response(response_data, status=status_code)
+        except DjangoValidationError as e:
+            return Response({'error': e.messages if hasattr(e, 'messages') else str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=False, methods=['post'], url_path='charge-dispensing')
+    def charge_dispensing(self, request):
+        """
+        Trigger automated billing when a prescription item is dispensed (Task 13).
+        Idempotent: repeated calls with same prescription item or stock movement return existing charge.
+        """
+        serializer = ChargeDispensingActionSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            # In-line comment: Execute medication dispensing billing trigger
+            result = serializer.save()
+            item = result['item']
+            created = result['created']
+
+            response_data = InvoiceItemSerializer(item).data
+            response_data['is_newly_created'] = created
+
+            status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+            return Response(response_data, status=status_code)
+        except DjangoValidationError as e:
+            return Response({'error': e.messages if hasattr(e, 'messages') else str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=False, methods=['post'], url_path='charge-bed-stay')
+    def charge_bed_stay(self, request):
+        """
+        Trigger automated billing for inpatient room and bed accommodation (Task 13).
+        """
+        serializer = ChargeBedStayActionSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = serializer.save()
+            item = result['item']
+            created = result['created']
+
+            response_data = InvoiceItemSerializer(item).data
+            response_data['is_newly_created'] = created
+
+            status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+            return Response(response_data, status=status_code)
+        except DjangoValidationError as e:
+            return Response({'error': e.messages if hasattr(e, 'messages') else str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=False, methods=['post'], url_path='charge-procedure')
+    def charge_procedure(self, request):
+        """
+        Trigger automated billing for diagnostic, imaging, lab test, or surgical procedures (Task 13).
+        """
+        serializer = ChargeProcedureActionSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = serializer.save()
+            item = result['item']
+            created = result['created']
+
+            response_data = InvoiceItemSerializer(item).data
+            response_data['is_newly_created'] = created
+
+            status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+            return Response(response_data, status=status_code)
+        except DjangoValidationError as e:
+            return Response({'error': e.messages if hasattr(e, 'messages') else str(e)}, status=status.HTTP_400_BAD_REQUEST)

@@ -89,7 +89,8 @@ class InvoiceAdmin(admin.ModelAdmin):
 @admin.register(InvoiceItem)
 class InvoiceItemAdmin(admin.ModelAdmin):
     """Admin configuration for Individual Line Items."""
-    list_display = ('invoice', 'item_type', 'description', 'quantity', 'unit_price', 'total_price')
+    list_display = ('invoice', 'item_type', 'description', 'quantity', 'unit_price', 'total_price', 'idempotency_key')
     list_filter = ('item_type',)
-    search_fields = ('description', 'invoice__invoice_number')
+    search_fields = ('description', 'invoice__invoice_number', 'idempotency_key')
     ordering = ('-created_at',)
+    readonly_fields = ('idempotency_key',)

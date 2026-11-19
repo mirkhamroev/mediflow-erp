@@ -1,3 +1,4 @@
+import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 from django.core.exceptions import ValidationError
@@ -7,8 +8,33 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.accounts.models import User
-from apps.organizations.models import Organization, Hospital, Department
-from apps.clinical.models import Patient, MedicationForm, DosageUnit, Medication, Encounter
+from apps.organizations.models import (
+    Organization,
+    Hospital,
+    Department,
+    StaffProfile,
+    DoctorProfile,
+    Ward,
+    Room,
+    Bed,
+)
+from apps.clinical.models import (
+    Patient,
+    MedicationForm,
+    DosageUnit,
+    Medication,
+    Encounter,
+    Admission,
+    Prescription,
+    PrescriptionItem,
+)
+from apps.inventory.models import (
+    Product,
+    ProductCategory,
+    Warehouse,
+    InventoryBatch,
+    StockMovement,
+)
 from .models import (
     ServiceCategory,
     Service,
@@ -18,7 +44,7 @@ from .models import (
     Invoice,
     InvoiceItem,
 )
-from .services import BillingService
+from .services import BillingService, ClinicalBillingTriggerService
 
 
 class FinanceBaseTestCase(TestCase):
@@ -57,6 +83,7 @@ class FinanceBaseTestCase(TestCase):
             password="StrongPassword123!",
             first_name="Charles",
             last_name="Babbage",
+            phone_number="+1555300111",
             role=User.Role.ACCOUNTANT,
             is_active=True,
         )
@@ -119,6 +146,51 @@ class FinanceBaseTestCase(TestCase):
             price=Decimal('15.00'),
             currency='USD',
             effective_from=date.today() - timedelta(days=30),
+        )
+
+        # Doctor & clinical staff fixtures (Phase 13)
+        self.doc_user = User.objects.create_user(
+            email="dr.watson@mediflow.com",
+            password="StrongPassword123!",
+            first_name="John",
+            last_name="Watson",
+            phone_number="+1555300222",
+            role=User.Role.DOCTOR,
+            is_active=True,
+        )
+        self.staff_profile = StaffProfile.objects.create(
+            user=self.doc_user,
+            organization=self.org,
+            hospital=self.hospital,
+            department=self.department,
+            employee_id="EMP-DOC-001",
+            hire_date=date(2020, 1, 1),
+        )
+        self.doctor = DoctorProfile.objects.create(
+            staff_profile=self.staff_profile,
+            specialization="Internal Medicine",
+            years_of_experience=10,
+            consultation_fee=Decimal('120.00'),
+            license_number="LIC-MD-12345",
+            license_expiry_date=date(2030, 1, 1),
+        )
+
+        # Inpatient infrastructure (Ward, Room with daily_rate, Bed)
+        self.ward = Ward.objects.create(
+            hospital=self.hospital,
+            department=self.department,
+            name="General Inpatient Ward",
+            code="WARD-GEN-01",
+            floor=2,
+        )
+        self.room = Room.objects.create(
+            ward=self.ward,
+            room_number="R-201",
+            daily_rate=Decimal('150.00'),
+        )
+        self.bed = Bed.objects.create(
+            room=self.room,
+            bed_number="B-01",
         )
 
 
@@ -307,6 +379,176 @@ class FinanceModelAndServiceTests(FinanceBaseTestCase):
         folio.refresh_from_db()
         self.assertEqual(folio.balance_due, Decimal('0.00'))
 
+    def test_charge_consultation_automatic_billing_and_idempotency(self):
+        """
+        Verify automatic consultation charge generation and zero duplicate billing on retry (Task 13).
+        """
+        # In-line comment: Create a clinical encounter
+        encounter = Encounter.objects.create(
+            patient=self.patient,
+            doctor=self.doctor,
+            hospital=self.hospital,
+            department=self.department,
+            encounter_type=Encounter.EncounterType.OUTPATIENT,
+            status=Encounter.Status.COMPLETED,
+            reason_for_visit="Severe migraine",
+            end_time=timezone.now(),
+        )
+
+        # In-line comment: First charge invocation
+        item1, created1 = ClinicalBillingTriggerService.charge_consultation(
+            encounter=encounter,
+            performed_by=self.user,
+        )
+        self.assertTrue(created1)
+        self.assertEqual(item1.item_type, InvoiceItem.ItemType.SERVICE)
+        self.assertEqual(item1.encounter, encounter)
+        self.assertEqual(item1.unit_price, Decimal('50.00'))
+        self.assertEqual(item1.idempotency_key, f"consultation:{encounter.id}")
+
+        invoice = item1.invoice
+        self.assertEqual(invoice.items.count(), 1)
+        self.assertEqual(invoice.total_amount, Decimal('50.00'))
+
+        # In-line comment: Second charge invocation (simulating retry or duplicate network call)
+        item2, created2 = ClinicalBillingTriggerService.charge_consultation(
+            encounter=encounter,
+            performed_by=self.user,
+        )
+        self.assertFalse(created2)
+        self.assertEqual(item1.id, item2.id)
+
+        # In-line comment: Assert that NO duplicate line items or inflated totals occurred
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.items.count(), 1)
+        self.assertEqual(invoice.total_amount, Decimal('50.00'))
+
+    def test_charge_dispensed_medication_automatic_billing_and_idempotency(self):
+        """
+        Verify automated medication dispensing billing with quantity calculation and idempotency (Task 13).
+        """
+        encounter = Encounter.objects.create(
+            patient=self.patient,
+            doctor=self.doctor,
+            hospital=self.hospital,
+            department=self.department,
+            encounter_type=Encounter.EncounterType.OUTPATIENT,
+        )
+        prescription = Prescription.objects.create(
+            patient=self.patient,
+            doctor=self.doctor,
+            encounter=encounter,
+            status=Prescription.Status.ISSUED,
+        )
+        rx_item = PrescriptionItem.objects.create(
+            prescription=prescription,
+            medication=self.medication,
+            dose="400mg",
+            frequency="TID",
+            duration="5 days",
+            quantity=15,
+            dispensed_quantity=15,
+            is_dispensed=True,
+        )
+
+        # In-line comment: Trigger dispensing charge
+        item1, created1 = ClinicalBillingTriggerService.charge_dispensed_medication(
+            prescription_item=rx_item,
+            quantity=Decimal('15.00'),
+            performed_by=self.user,
+        )
+        self.assertTrue(created1)
+        self.assertEqual(item1.item_type, InvoiceItem.ItemType.MEDICATION)
+        self.assertEqual(item1.prescription_item, rx_item)
+        self.assertEqual(item1.quantity, Decimal('15.00'))
+        self.assertEqual(item1.unit_price, Decimal('15.00'))  # $15.00 tariff
+        self.assertEqual(item1.total_price, Decimal('225.00'))  # 15 * 15 = 225.00
+        self.assertEqual(item1.idempotency_key, f"dispense:{rx_item.id}")
+
+        # In-line comment: Second invocation must return existing charge without creating duplicate
+        item2, created2 = ClinicalBillingTriggerService.charge_dispensed_medication(
+            prescription_item=rx_item,
+            quantity=Decimal('15.00'),
+            performed_by=self.user,
+        )
+        self.assertFalse(created2)
+        self.assertEqual(item1.id, item2.id)
+
+        invoice = item1.invoice
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.items.count(), 1)
+        self.assertEqual(invoice.total_amount, Decimal('225.00'))
+
+    def test_charge_bed_accommodation_and_idempotency(self):
+        """
+        Verify inpatient bed accommodation accrual and daily rate computation (Task 13).
+        """
+        admission = Admission.objects.create(
+            patient=self.patient,
+            hospital=self.hospital,
+            department=self.department,
+            admitting_doctor=self.doctor,
+            ward=self.ward,
+            room=self.room,
+            bed=self.bed,
+            status=Admission.Status.ADMITTED,
+            admission_reason="Acute appendicitis postoperative care",
+        )
+
+        # In-line comment: Accrue 3 days of bed accommodation ($150.00/day)
+        item1, created1 = ClinicalBillingTriggerService.charge_bed_accommodation(
+            admission=admission,
+            days=Decimal('3.00'),
+            performed_by=self.user,
+        )
+        self.assertTrue(created1)
+        self.assertEqual(item1.item_type, InvoiceItem.ItemType.BED)
+        self.assertEqual(item1.quantity, Decimal('3.00'))
+        self.assertEqual(item1.unit_price, Decimal('150.00'))
+        self.assertEqual(item1.total_price, Decimal('450.00'))
+
+        # In-line comment: Re-triggering on same date returns existing charge
+        item2, created2 = ClinicalBillingTriggerService.charge_bed_accommodation(
+            admission=admission,
+            days=Decimal('3.00'),
+            performed_by=self.user,
+        )
+        self.assertFalse(created2)
+        self.assertEqual(item1.id, item2.id)
+
+        invoice = item1.invoice
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.items.count(), 1)
+        self.assertEqual(invoice.total_amount, Decimal('450.00'))
+
+    def test_idempotency_key_prevents_duplicate_charge_at_db_level(self):
+        """
+        Verify that database unique constraint strictly rejects duplicate idempotency keys.
+        """
+        folio = BillingService.get_or_create_patient_folio(patient=self.patient)
+        invoice = BillingService.create_invoice(
+            folio=folio,
+            hospital=self.hospital,
+            items_data=[{'service': self.service_cons, 'quantity': Decimal('1.00')}],
+            created_by=self.user,
+        )
+
+        # Set idempotency_key on first item
+        item1 = invoice.items.first()
+        item1.idempotency_key = "UNIQUE-IDEMP-KEY-999"
+        item1.save()
+
+        # In-line comment: Attempting to insert another item with identical idempotency key must raise IntegrityError / ValidationError
+        from django.db import IntegrityError
+        with self.assertRaises((IntegrityError, ValidationError)):
+            InvoiceItem.objects.create(
+                invoice=invoice,
+                description="Duplicate charge attempt",
+                quantity=Decimal('1.00'),
+                unit_price=Decimal('50.00'),
+                idempotency_key="UNIQUE-IDEMP-KEY-999",
+            )
+
 
 class FinanceAPITests(APITestCase):
     """
@@ -338,6 +580,7 @@ class FinanceAPITests(APITestCase):
             password="StrongPassword123!",
             first_name="Ada",
             last_name="Lovelace",
+            phone_number="+1555400111",
             role=User.Role.ACCOUNTANT,
             is_active=True,
         )
@@ -370,6 +613,70 @@ class FinanceAPITests(APITestCase):
         self.folio = PatientFolio.objects.create(
             patient=self.patient,
             status=PatientFolio.Status.OPEN,
+        )
+
+        # Department, Doctor, Ward, Room, Bed fixtures for triggers
+        self.dept = Department.objects.create(
+            hospital=self.hospital,
+            name="Emergency Department",
+            code="EMERG",
+            description="Emergency Medicine Unit",
+        )
+        self.doc_user = User.objects.create_user(
+            email="api.doctor@mediflow.com",
+            password="StrongPassword123!",
+            first_name="Gregory",
+            last_name="House",
+            phone_number="+1555400222",
+            role=User.Role.DOCTOR,
+            is_active=True,
+        )
+        self.staff_profile = StaffProfile.objects.create(
+            user=self.doc_user,
+            organization=self.org,
+            hospital=self.hospital,
+            department=self.dept,
+            employee_id="EMP-API-DOC",
+            hire_date=date(2021, 1, 1),
+        )
+        self.doctor = DoctorProfile.objects.create(
+            staff_profile=self.staff_profile,
+            specialization="Emergency Medicine",
+            years_of_experience=12,
+            consultation_fee=Decimal('150.00'),
+            license_number="LIC-API-DOC",
+            license_expiry_date=date(2030, 1, 1),
+        )
+        self.form = MedicationForm.objects.create(name="Injection", code="INJ")
+        self.unit = DosageUnit.objects.create(name="Milligram", symbol="mg")
+        self.medication = Medication.objects.create(
+            name="Morphine 10mg/ml",
+            generic_name="Morphine Sulfate",
+            form=self.form,
+            dosage_unit=self.unit,
+            strength="10mg/ml",
+        )
+        self.med_price = MedicationPrice.objects.create(
+            medication=self.medication,
+            price=Decimal('25.00'),
+            currency='USD',
+            effective_from=date.today() - timedelta(days=30),
+        )
+        self.ward = Ward.objects.create(
+            hospital=self.hospital,
+            department=self.dept,
+            name="Acute Care Ward",
+            code="ACUTE-01",
+            floor=1,
+        )
+        self.room = Room.objects.create(
+            ward=self.ward,
+            room_number="R-10",
+            daily_rate=Decimal('200.00'),
+        )
+        self.bed = Bed.objects.create(
+            room=self.room,
+            bed_number="B-101",
         )
 
     def test_api_create_invoice_endpoint(self):
@@ -528,4 +835,144 @@ class FinanceAPITests(APITestCase):
         success_resp = self.client.post(f'/api/finance/folios/{self.folio.id}/close/')
         self.assertEqual(success_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(success_resp.data['status'], PatientFolio.Status.CLOSED)
+
+    def test_api_charge_consultation_endpoint(self):
+        """
+        Test POST /api/finance/triggers/charge-consultation/ with idempotency verification (Task 13).
+        """
+        encounter = Encounter.objects.create(
+            patient=self.patient,
+            doctor=self.doctor,
+            hospital=self.hospital,
+            department=self.dept,
+            encounter_type=Encounter.EncounterType.EMERGENCY,
+            status=Encounter.Status.COMPLETED,
+        )
+
+        payload = {
+            'encounter': str(encounter.id),
+            'service': str(self.service.id),
+            'notes': 'Emergency triage consultation',
+        }
+
+        # First API call -> must return 201 Created
+        resp1 = self.client.post('/api/finance/triggers/charge-consultation/', payload, format='json')
+        self.assertEqual(resp1.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp1.data['is_newly_created'])
+        self.assertEqual(Decimal(resp1.data['unit_price']), Decimal('120.00'))
+        item_id = resp1.data['id']
+
+        # Second API call with same encounter -> must return 200 OK and same item
+        resp2 = self.client.post('/api/finance/triggers/charge-consultation/', payload, format='json')
+        self.assertEqual(resp2.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp2.data['is_newly_created'])
+        self.assertEqual(resp2.data['id'], item_id)
+
+    def test_api_charge_dispensing_endpoint(self):
+        """
+        Test POST /api/finance/triggers/charge-dispensing/ with idempotency verification (Task 13).
+        """
+        encounter = Encounter.objects.create(
+            patient=self.patient,
+            doctor=self.doctor,
+            hospital=self.hospital,
+            department=self.dept,
+            encounter_type=Encounter.EncounterType.OUTPATIENT,
+        )
+        prescription = Prescription.objects.create(
+            patient=self.patient,
+            doctor=self.doctor,
+            encounter=encounter,
+            status=Prescription.Status.ISSUED,
+        )
+        rx_item = PrescriptionItem.objects.create(
+            prescription=prescription,
+            medication=self.medication,
+            dose="10mg",
+            frequency="Stat",
+            duration="1 day",
+            quantity=2,
+            dispensed_quantity=2,
+            is_dispensed=True,
+        )
+
+        payload = {
+            'prescription_item': str(rx_item.id),
+            'quantity': '2.00',
+            'notes': 'Stat pain relief injection',
+        }
+
+        # First call -> 201 Created ($25.00/unit * 2 = $50.00)
+        resp1 = self.client.post('/api/finance/triggers/charge-dispensing/', payload, format='json')
+        self.assertEqual(resp1.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp1.data['is_newly_created'])
+        self.assertEqual(Decimal(resp1.data['total_price']), Decimal('50.00'))
+        item_id = resp1.data['id']
+
+        # Second call -> 200 OK (idempotent duplicate prevention)
+        resp2 = self.client.post('/api/finance/triggers/charge-dispensing/', payload, format='json')
+        self.assertEqual(resp2.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp2.data['is_newly_created'])
+        self.assertEqual(resp2.data['id'], item_id)
+
+    def test_api_charge_bed_stay_endpoint(self):
+        """
+        Test POST /api/finance/triggers/charge-bed-stay/ with length of stay calculation (Task 13).
+        """
+        admission = Admission.objects.create(
+            patient=self.patient,
+            hospital=self.hospital,
+            department=self.dept,
+            admitting_doctor=self.doctor,
+            ward=self.ward,
+            room=self.room,
+            bed=self.bed,
+            status=Admission.Status.ADMITTED,
+            admission_reason="Acute trauma observation",
+        )
+
+        payload = {
+            'admission': str(admission.id),
+            'days': '2.00',
+            'daily_rate': '200.00',
+            'notes': '2 nights in acute care room',
+        }
+
+        # First call -> 201 Created (2 * 200.00 = 400.00)
+        resp1 = self.client.post('/api/finance/triggers/charge-bed-stay/', payload, format='json')
+        self.assertEqual(resp1.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp1.data['is_newly_created'])
+        self.assertEqual(Decimal(resp1.data['total_price']), Decimal('400.00'))
+        item_id = resp1.data['id']
+
+        # Second call -> 200 OK idempotent
+        resp2 = self.client.post('/api/finance/triggers/charge-bed-stay/', payload, format='json')
+        self.assertEqual(resp2.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp2.data['is_newly_created'])
+        self.assertEqual(resp2.data['id'], item_id)
+
+    def test_api_charge_procedure_endpoint(self):
+        """
+        Test POST /api/finance/triggers/charge-procedure/ with procedure chargemaster rates (Task 13).
+        """
+        payload = {
+            'patient': str(self.patient.id),
+            'service': str(self.service.id),
+            'quantity': '1.00',
+            'idempotency_key': f"proc-test-{uuid.uuid4().hex[:8]}",
+            'notes': 'Urgent diagnostic evaluation',
+        }
+
+        # First call -> 201 Created
+        resp1 = self.client.post('/api/finance/triggers/charge-procedure/', payload, format='json')
+        self.assertEqual(resp1.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp1.data['is_newly_created'])
+        item_id = resp1.data['id']
+
+        # Second call with same idempotency key -> 200 OK
+        resp2 = self.client.post('/api/finance/triggers/charge-procedure/', payload, format='json')
+        self.assertEqual(resp2.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp2.data['is_newly_created'])
+        self.assertEqual(resp2.data['id'], item_id)
+
 
