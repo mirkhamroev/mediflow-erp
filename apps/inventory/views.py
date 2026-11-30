@@ -454,4 +454,8 @@ class TemperatureLogViewSet(BaseInventoryViewSet):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 class Animals(AuditRetrieveMixin, viewsets.ViewSet):
+    """
+    This calss is being written for testing purposes in order to test an other project,
+    it will not affect the real project APIs!
+    """
     pass
