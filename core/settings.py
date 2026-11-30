@@ -61,6 +61,8 @@ INSTALLED_APPS = [
     'apps.organizations',
     'apps.finance',
     'apps.audit',
+    'silk',
+
 
 ]
 
@@ -87,6 +89,7 @@ MIDDLEWARE = [
     'apps.commons.middleware.AuditContextMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'silk.middleware.SilkyMiddleware',
 ]
 
 ROOT_URLCONF = 'core.urls'

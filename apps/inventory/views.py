@@ -452,3 +452,6 @@ class TemperatureLogViewSet(BaseInventoryViewSet):
         affected = TemperatureMonitoringService.get_affected_batches_on_breach(log_instance)
         serializer = InventoryBatchSerializer(affected, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+class Animals(AuditRetrieveMixin, viewsets.ViewSet):
+    pass
